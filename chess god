@@ -1,0 +1,2514 @@
+--[[
+    CHESS GOD  //  autoplay for Chess Battle (Roblox)
+    ------------------------------------------------------------------
+    Reads the live match replica, searches with a full alpha/beta engine
+    (zobrist TT, killers, history, quiescence, null move, LMR, tapered
+    eval), and submits through the game's own move path so the server
+    sees exactly what a human click produces.
+
+    - autoexec-safe: self-gates on Chess Battle (place id + module probe)
+    - panel is the game's own settings shell rebuilt with our controls,
+      docked under the native settings button
+    - opponent mimic: your think time tracks their observed move time
+      with a selectable +- range, then gets clamped by the live clock
+      so it never stalls or flags
+    - board concealment on focus loss is removed (shield, overlay and
+      the Chess_WindowFocus away report)
+    - never acts off-turn, never spams the remote
+]]
+
+if getgenv().ChessGod and getgenv().ChessGod.Destroy then
+    pcall(function() getgenv().ChessGod.Destroy() end)
+end
+
+local Players = game:GetService("Players")
+local UIS     = game:GetService("UserInputService")
+local RS      = game:GetService("ReplicatedStorage")
+local LP      = Players.LocalPlayer
+
+local bxor = bit32.bxor
+local band = bit32.band
+
+--==================================================================
+-- 1. ENGINE CORE
+--==================================================================
+local E = {}
+
+local W, B = 0, 1
+local PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING = 1, 2, 3, 4, 5, 6
+local VAL = { 100, 320, 335, 500, 950, 20000 }
+
+local function pc(color, t) return color * 8 + t end
+local function pcolor(p) return p // 8 end
+local function ptype(p) return p % 8 end
+local function fileOf(sq) return sq % 8 end
+local function rankOf(sq) return sq // 8 end
+local function mirror(sq) return (7 - sq // 8) * 8 + sq % 8 end
+
+-- packed move: from + to*64 + promo*4096 + flag*32768
+local function enc(from, to, promo, flag)
+    return from + to * 64 + (promo or 0) * 4096 + (flag or 0) * 32768
+end
+local function mFrom(m) return m % 64 end
+local function mTo(m) return (m // 64) % 64 end
+local function mPromo(m) return (m // 4096) % 8 end
+local function mFlag(m) return (m // 32768) % 4 end
+
+local KNIGHT_D = { {1,2},{2,1},{2,-1},{1,-2},{-1,-2},{-2,-1},{-2,1},{-1,2} }
+local KING_D   = { {1,0},{1,1},{0,1},{-1,1},{-1,0},{-1,-1},{0,-1},{1,-1} }
+local BISHOP_D = { {1,1},{1,-1},{-1,1},{-1,-1} }
+local ROOK_D   = { {1,0},{-1,0},{0,1},{0,-1} }
+
+local KNIGHT_T, KING_T = {}, {}
+for sq = 0, 63 do
+    local f, r = fileOf(sq), rankOf(sq)
+    KNIGHT_T[sq] = {}
+    for _, d in ipairs(KNIGHT_D) do
+        local nf, nr = f + d[1], r + d[2]
+        if nf >= 0 and nf < 8 and nr >= 0 and nr < 8 then
+            KNIGHT_T[sq][#KNIGHT_T[sq] + 1] = nr * 8 + nf
+        end
+    end
+    KING_T[sq] = {}
+    for _, d in ipairs(KING_D) do
+        local nf, nr = f + d[1], r + d[2]
+        if nf >= 0 and nf < 8 and nr >= 0 and nr < 8 then
+            KING_T[sq][#KING_T[sq] + 1] = nr * 8 + nf
+        end
+    end
+end
+
+-- Zobrist
+math.randomseed(20251211)
+local ZP, ZC, ZE, ZS = {}, {}, {}, {}
+for p = 0, 15 do
+    ZP[p] = {}
+    for sq = 0, 63 do ZP[p][sq] = math.random(1, 2147483646) end
+end
+for i = 0, 15 do ZC[i] = math.random(1, 2147483646) end
+for i = 0, 8 do ZE[i] = math.random(1, 2147483646) end
+ZS[0], ZS[1] = math.random(1, 2147483646), math.random(1, 2147483646)
+
+local CASTLE_WK, CASTLE_WQ, CASTLE_BK, CASTLE_BQ = 1, 2, 4, 8
+local CASTLE_MASK = {}
+for sq = 0, 63 do CASTLE_MASK[sq] = 15 end
+CASTLE_MASK[4]  = 12
+CASTLE_MASK[0]  = 13
+CASTLE_MASK[7]  = 14
+CASTLE_MASK[60] = 3
+CASTLE_MASK[56] = 11
+CASTLE_MASK[63] = 7
+
+local function newPos()
+    return {
+        b = {}, side = W, castle = 15, ep = -1, half = 0, full = 1,
+        kings = { 4, 60 }, hash = 0,
+    }
+end
+
+local PIECE_CHARS = { p = PAWN, n = KNIGHT, b = BISHOP, r = ROOK, q = QUEEN, k = KING }
+
+local function parseFen(fen)
+    local pos = newPos()
+    local parts = {}
+    for s in string.gmatch(fen, "%S+") do parts[#parts + 1] = s end
+    local rows = {}
+    for s in string.gmatch(parts[1] or "", "[^/]+") do rows[#rows + 1] = s end
+    for i = 1, 8 do
+        local rank = 8 - i
+        local file = 0
+        local rowStr = rows[i] or "8"
+        for ci = 1, #rowStr do
+            local c = rowStr:sub(ci, ci)
+            local digits = tonumber(c)
+            if digits then
+                file = file + digits
+            else
+                local t = PIECE_CHARS[c:lower()]
+                if t then
+                    local color = (c == c:upper()) and W or B
+                    local sq = rank * 8 + file
+                    pos.b[sq] = pc(color, t)
+                    if t == KING then pos.kings[color + 1] = sq end
+                    file = file + 1
+                end
+            end
+        end
+    end
+    pos.side = (parts[2] == "b") and B or W
+    local cast = parts[3] or "-"
+    pos.castle = 0
+    if cast:find("K", 1, true) then pos.castle = pos.castle + CASTLE_WK end
+    if cast:find("Q", 1, true) then pos.castle = pos.castle + CASTLE_WQ end
+    if cast:find("k", 1, true) then pos.castle = pos.castle + CASTLE_BK end
+    if cast:find("q", 1, true) then pos.castle = pos.castle + CASTLE_BQ end
+
+    local epStr = parts[4]
+    if epStr and epStr ~= "-" and #epStr == 2 then
+        local f = string.byte(epStr:sub(1, 1)) - 97
+        local r = tonumber(epStr:sub(2, 2)) - 1
+        if f >= 0 and f < 8 and r >= 0 and r < 8 then pos.ep = r * 8 + f end
+    end
+    pos.half = tonumber(parts[5] or "0") or 0
+    pos.full = tonumber(parts[6] or "1") or 1
+
+    local h = 0
+    for sq = 0, 63 do
+        local p = pos.b[sq]
+        if p then h = bxor(h, ZP[p][sq]) end
+    end
+    h = bxor(h, ZC[pos.castle])
+    if pos.ep >= 0 then h = bxor(h, ZE[fileOf(pos.ep)]) end
+    if pos.side == B then h = bxor(h, ZS[1]) end
+    pos.hash = h
+    return pos
+end
+
+local function isAttacked(pos, sq, by)
+    local bb = pos.b
+    local f0, r0 = fileOf(sq), rankOf(sq)
+
+    if by == W then
+        if r0 > 0 then
+            if f0 > 0 and bb[sq - 9] == pc(W, PAWN) then return true end
+            if f0 < 7 and bb[sq - 7] == pc(W, PAWN) then return true end
+        end
+    else
+        if r0 < 7 then
+            if f0 > 0 and bb[sq + 7] == pc(B, PAWN) then return true end
+            if f0 < 7 and bb[sq + 9] == pc(B, PAWN) then return true end
+        end
+    end
+
+    local targets = KNIGHT_T[sq]
+    for i = 1, #targets do
+        if bb[targets[i]] == pc(by, KNIGHT) then return true end
+    end
+    targets = KING_T[sq]
+    for i = 1, #targets do
+        if bb[targets[i]] == pc(by, KING) then return true end
+    end
+
+    for _, d in ipairs(BISHOP_D) do
+        local f, r = f0 + d[1], r0 + d[2]
+        while f >= 0 and f < 8 and r >= 0 and r < 8 do
+            local p = bb[r * 8 + f]
+            if p then
+                if pcolor(p) == by then
+                    local t = ptype(p)
+                    if t == BISHOP or t == QUEEN then return true end
+                end
+                break
+            end
+            f, r = f + d[1], r + d[2]
+        end
+    end
+    for _, d in ipairs(ROOK_D) do
+        local f, r = f0 + d[1], r0 + d[2]
+        while f >= 0 and f < 8 and r >= 0 and r < 8 do
+            local p = bb[r * 8 + f]
+            if p then
+                if pcolor(p) == by then
+                    local t = ptype(p)
+                    if t == ROOK or t == QUEEN then return true end
+                end
+                break
+            end
+            f, r = f + d[1], r + d[2]
+        end
+    end
+    return false
+end
+
+local function makeMove(pos, m)
+    local from, to, promo, flag = mFrom(m), mTo(m), mPromo(m), mFlag(m)
+    local bb = pos.b
+    local piece = bb[from]
+    local color = pcolor(piece)
+    local moving = ptype(piece)
+    local capSq = to
+    if flag == 2 then capSq = (color == W) and (to - 8) or (to + 8) end
+    local captured = bb[capSq]
+
+    local undo = {
+        from, to, piece, captured, capSq,
+        pos.castle, pos.ep, pos.half, pos.hash, pos.kings[1], pos.kings[2],
+    }
+
+    local h = pos.hash
+    if pos.ep >= 0 then h = bxor(h, ZE[fileOf(pos.ep)]) end
+    h = bxor(h, ZP[piece][from])
+    if captured then h = bxor(h, ZP[captured][capSq]) end
+
+    bb[from] = nil
+    bb[to] = piece
+    if flag == 2 then bb[capSq] = nil end
+
+    if promo ~= 0 and moving == PAWN then
+        local np = pc(color, promo)
+        bb[to] = np
+        h = bxor(h, ZP[np][to])
+    else
+        h = bxor(h, ZP[piece][to])
+    end
+
+    if flag == 3 then
+        local rookFrom, rookTo
+        if to > from then
+            rookFrom, rookTo = from + 3, from + 1
+        else
+            rookFrom, rookTo = from - 4, from - 1
+        end
+        local rp = pc(color, ROOK)
+        bb[rookFrom] = nil
+        bb[rookTo] = rp
+        h = bxor(h, ZP[rp][rookFrom])
+        h = bxor(h, ZP[rp][rookTo])
+    end
+
+    if moving == KING then pos.kings[color + 1] = to end
+
+    local nc = band(band(pos.castle, CASTLE_MASK[from]), CASTLE_MASK[to])
+    h = bxor(h, ZC[pos.castle])
+    h = bxor(h, ZC[nc])
+    pos.castle = nc
+    pos.ep = -1
+    if moving == PAWN and flag == 1 then
+        pos.ep = (color == W) and (from + 8) or (from - 8)
+    end
+    if pos.ep >= 0 then h = bxor(h, ZE[fileOf(pos.ep)]) end
+    pos.half = (moving == PAWN or captured) and 0 or (pos.half + 1)
+    if color == B then pos.full = pos.full + 1 end
+    pos.side = (color == W) and B or W
+    h = bxor(h, ZS[1])
+    pos.hash = h
+
+    return undo
+end
+
+local function unmakeMove(pos, m, undo)
+    local bb = pos.b
+    local from, to, flag = undo[1], undo[2], mFlag(m)
+    local piece, captured, capSq = undo[3], undo[4], undo[5]
+    local color = pcolor(piece)
+
+    bb[to] = nil
+    bb[from] = piece
+    if captured then bb[capSq] = captured end
+
+    if flag == 3 then
+        if to > from then
+            bb[from + 1] = nil
+            bb[from + 3] = pc(color, ROOK)
+        else
+            bb[from - 1] = nil
+            bb[from - 4] = pc(color, ROOK)
+        end
+    end
+
+    pos.kings[1] = undo[10]
+    pos.kings[2] = undo[11]
+    pos.castle = undo[6]
+    pos.ep = undo[7]
+    pos.half = undo[8]
+    pos.side = color
+    if color == B then pos.full = pos.full - 1 end
+    pos.hash = undo[9]
+end
+
+local function genPseudo(pos, capturesOnly)
+    local out = {}
+    local bb, side = pos.b, pos.side
+    local n = 0
+
+    for sq = 0, 63 do
+        local p = bb[sq]
+        if p and pcolor(p) == side then
+            local t = ptype(p)
+            if t == PAWN then
+                local dir = (side == W) and 8 or -8
+                local startRank = (side == W) and 1 or 6
+                local promoRank = (side == W) and 6 or 1
+                local f = fileOf(sq)
+                local one = sq + dir
+                if not bb[one] and f >= 0 and f < 8 then
+                    if rankOf(sq) == promoRank then
+                        n = n + 1; out[n] = enc(sq, one, QUEEN)
+                        n = n + 1; out[n] = enc(sq, one, ROOK)
+                        n = n + 1; out[n] = enc(sq, one, BISHOP)
+                        n = n + 1; out[n] = enc(sq, one, KNIGHT)
+                    elseif not capturesOnly then
+                        n = n + 1; out[n] = enc(sq, one)
+                        if rankOf(sq) == startRank and not bb[one + dir] then
+                            n = n + 1; out[n] = enc(sq, one + dir, 0, 1)
+                        end
+                    end
+                end
+                for _, df in ipairs({ -1, 1 }) do
+                    local nf = f + df
+                    if nf >= 0 and nf < 8 then
+                        local tgt = sq + dir + df
+                        local tp = bb[tgt]
+                        if tp and pcolor(tp) ~= side then
+                            if rankOf(sq) == promoRank then
+                                n = n + 1; out[n] = enc(sq, tgt, QUEEN)
+                                n = n + 1; out[n] = enc(sq, tgt, ROOK)
+                                n = n + 1; out[n] = enc(sq, tgt, BISHOP)
+                                n = n + 1; out[n] = enc(sq, tgt, KNIGHT)
+                            else
+                                n = n + 1; out[n] = enc(sq, tgt)
+                            end
+                        elseif tgt == pos.ep and tgt >= 0 then
+                            n = n + 1; out[n] = enc(sq, tgt, 0, 2)
+                        end
+                    end
+                end
+            elseif t == KNIGHT or t == KING then
+                local tbl = (t == KNIGHT) and KNIGHT_T[sq] or KING_T[sq]
+                for i = 1, #tbl do
+                    local tgt = tbl[i]
+                    local tp = bb[tgt]
+                    if tp then
+                        if pcolor(tp) ~= side then n = n + 1; out[n] = enc(sq, tgt) end
+                    elseif not capturesOnly then
+                        n = n + 1; out[n] = enc(sq, tgt)
+                    end
+                end
+            else
+                local dirs = (t == ROOK) and ROOK_D or BISHOP_D
+                local f0, r0 = fileOf(sq), rankOf(sq)
+                local dirCount = (t == QUEEN) and 2 or 1
+                for di = 1, dirCount do
+                    local set = (di == 1) and dirs or ROOK_D
+                    if t == QUEEN and di == 1 then set = BISHOP_D end
+                    for _, d in ipairs(set) do
+                        local f, r = f0 + d[1], r0 + d[2]
+                        while f >= 0 and f < 8 and r >= 0 and r < 8 do
+                            local tgt = r * 8 + f
+                            local tp = bb[tgt]
+                            if tp then
+                                if pcolor(tp) ~= side then n = n + 1; out[n] = enc(sq, tgt) end
+                                break
+                            elseif not capturesOnly then
+                                n = n + 1; out[n] = enc(sq, tgt)
+                            end
+                            f, r = f + d[1], r + d[2]
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not capturesOnly then
+        if side == W then
+            if band(pos.castle, CASTLE_WK) ~= 0 and not bb[5] and not bb[6]
+                and bb[7] == pc(W, ROOK) and bb[4] == pc(W, KING)
+                and not isAttacked(pos, 4, B) and not isAttacked(pos, 5, B)
+                and not isAttacked(pos, 6, B) then
+                n = n + 1; out[n] = enc(4, 6, 0, 3)
+            end
+            if band(pos.castle, CASTLE_WQ) ~= 0 and not bb[3] and not bb[2] and not bb[1]
+                and bb[0] == pc(W, ROOK) and bb[4] == pc(W, KING)
+                and not isAttacked(pos, 4, B) and not isAttacked(pos, 3, B)
+                and not isAttacked(pos, 2, B) then
+                n = n + 1; out[n] = enc(4, 2, 0, 3)
+            end
+        else
+            if band(pos.castle, CASTLE_BK) ~= 0 and not bb[61] and not bb[62]
+                and bb[63] == pc(B, ROOK) and bb[60] == pc(B, KING)
+                and not isAttacked(pos, 60, W) and not isAttacked(pos, 61, W)
+                and not isAttacked(pos, 62, W) then
+                n = n + 1; out[n] = enc(60, 62, 0, 3)
+            end
+            if band(pos.castle, CASTLE_BQ) ~= 0 and not bb[59] and not bb[58] and not bb[57]
+                and bb[56] == pc(B, ROOK) and bb[60] == pc(B, KING)
+                and not isAttacked(pos, 60, W) and not isAttacked(pos, 59, W)
+                and not isAttacked(pos, 58, W) then
+                n = n + 1; out[n] = enc(60, 58, 0, 3)
+            end
+        end
+    end
+
+    return out
+end
+
+local function genLegal(pos)
+    local moves = genPseudo(pos, false)
+    local legal = {}
+    local side = pos.side
+    local enemy = (side == W) and B or W
+    for i = 1, #moves do
+        local m = moves[i]
+        local undo = makeMove(pos, m)
+        local ok = not isAttacked(pos, pos.kings[side + 1], enemy)
+        unmakeMove(pos, m, undo)
+        if ok then legal[#legal + 1] = m end
+    end
+    return legal
+end
+
+local function inCheck(pos)
+    local side = pos.side
+    return isAttacked(pos, pos.kings[side + 1], (side == W) and B or W)
+end
+
+local function hasNonPawn(pos, side)
+    for sq = 0, 63 do
+        local p = pos.b[sq]
+        if p and pcolor(p) == side then
+            local t = ptype(p)
+            if t ~= PAWN and t ~= KING then return true end
+        end
+    end
+    return false
+end
+
+--==================================================================
+-- 2. EVAL
+--==================================================================
+local PST_PAWN = {
+     0,  0,  0,  0,  0,  0,  0,  0,
+     5, 10, 10,-20,-20, 10, 10,  5,
+     5, -5,-10,  0,  0,-10, -5,  5,
+     0,  0,  0, 20, 20,  0,  0,  0,
+     5,  5, 10, 25, 25, 10,  5,  5,
+    10, 10, 20, 30, 30, 20, 10, 10,
+    50, 50, 50, 50, 50, 50, 50, 50,
+     0,  0,  0,  0,  0,  0,  0,  0,
+}
+local PST_KNIGHT = {
+    -50,-40,-30,-30,-30,-30,-40,-50,
+    -40,-20,  0,  5,  5,  0,-20,-40,
+    -30,  5, 10, 15, 15, 10,  5,-30,
+    -30,  0, 15, 20, 20, 15,  0,-30,
+    -30,  5, 15, 20, 20, 15,  5,-30,
+    -30,  0, 10, 15, 15, 10,  0,-30,
+    -40,-20,  0,  0,  0,  0,-20,-40,
+    -50,-40,-30,-30,-30,-30,-40,-50,
+}
+local PST_BISHOP = {
+    -20,-10,-10,-10,-10,-10,-10,-20,
+    -10,  5,  0,  0,  0,  0,  5,-10,
+    -10, 10, 10, 10, 10, 10, 10,-10,
+    -10,  0, 10, 10, 10, 10,  0,-10,
+    -10,  5,  5, 10, 10,  5,  5,-10,
+    -10,  0,  5, 10, 10,  5,  0,-10,
+    -10,  0,  0,  0,  0,  0,  0,-10,
+    -20,-10,-10,-10,-10,-10,-10,-20,
+}
+local PST_ROOK = {
+     0,  0,  0,  5,  5,  0,  0,  0,
+    -5,  0,  0,  0,  0,  0,  0, -5,
+    -5,  0,  0,  0,  0,  0,  0, -5,
+    -5,  0,  0,  0,  0,  0,  0, -5,
+    -5,  0,  0,  0,  0,  0,  0, -5,
+    -5,  0,  0,  0,  0,  0,  0, -5,
+     5, 10, 10, 10, 10, 10, 10,  5,
+     0,  0,  0,  0,  0,  0,  0,  0,
+}
+local PST_QUEEN = {
+    -20,-10,-10, -5, -5,-10,-10,-20,
+    -10,  0,  5,  0,  0,  0,  0,-10,
+    -10,  5,  5,  5,  5,  5,  0,-10,
+      0,  0,  5,  5,  5,  5,  0, -5,
+     -5,  0,  5,  5,  5,  5,  0, -5,
+    -10,  0,  5,  5,  5,  5,  0,-10,
+    -10,  0,  0,  0,  0,  0,  0,-10,
+    -20,-10,-10, -5, -5,-10,-10,-20,
+}
+local PST_KING_MID = {
+     20, 30, 10,  0,  0, 10, 30, 20,
+     20, 20,  0,  0,  0,  0, 20, 20,
+    -10,-20,-20,-20,-20,-20,-20,-10,
+    -20,-30,-30,-40,-40,-30,-30,-20,
+    -30,-40,-40,-50,-50,-40,-40,-30,
+    -30,-40,-40,-50,-50,-40,-40,-30,
+    -30,-40,-40,-50,-50,-40,-40,-30,
+    -30,-40,-40,-50,-50,-40,-40,-30,
+}
+local PST_KING_END = {
+    -50,-40,-30,-20,-20,-30,-40,-50,
+    -30,-20,-10,  0,  0,-10,-20,-30,
+    -30,-10, 20, 30, 30, 20,-10,-30,
+    -30,-10, 30, 40, 40, 30,-10,-30,
+    -30,-10, 30, 40, 40, 30,-10,-30,
+    -30,-10, 20, 30, 30, 20,-10,-30,
+    -30,-30,  0,  0,  0,  0,-30,-30,
+    -50,-30,-30,-30,-30,-30,-30,-50,
+}
+
+local PST = {
+    [PAWN] = PST_PAWN, [KNIGHT] = PST_KNIGHT, [BISHOP] = PST_BISHOP,
+    [ROOK] = PST_ROOK, [QUEEN] = PST_QUEEN,
+}
+
+local function evalSide(pos, c)
+    local bb = pos.b
+    local sign = (c == W) and 1 or -1
+    local score = 0
+    local nonPawn = 0
+    local bishops = 0
+    local files, front, pawnSquares = {}, {}, {}
+    for i = 0, 7 do files[i] = 0; front[i] = -1 end
+
+    for sq = 0, 63 do
+        local p = bb[sq]
+        if p and pcolor(p) == c then
+            local t = ptype(p)
+            if t ~= PAWN and t ~= KING then nonPawn = nonPawn + VAL[t] end
+            if t == BISHOP then bishops = bishops + 1 end
+            if t == PAWN then
+                local f = fileOf(sq)
+                files[f] = files[f] + 1
+                local r = rankOf(sq)
+                local adv = (c == W) and r or (7 - r)
+                if adv > front[f] then front[f] = adv end
+                pawnSquares[#pawnSquares + 1] = sq
+            end
+            score = score + VAL[t]
+            if t ~= KING then
+                local idx = (c == W) and sq or mirror(sq)
+                score = score + PST[t][idx + 1]
+            end
+        end
+    end
+
+    if bishops >= 2 then score = score + 32 end
+
+    for f = 0, 7 do
+        local n = files[f]
+        if n > 1 then score = score - 12 * (n - 1) end
+        if n > 0 then
+            local left = (f > 0) and files[f - 1] or 0
+            local right = (f < 7) and files[f + 1] or 0
+            if left == 0 and right == 0 then score = score - 14 end
+        end
+    end
+
+    for i = 1, #pawnSquares do
+        local sq = pawnSquares[i]
+        local f = fileOf(sq)
+        local r = rankOf(sq)
+        local passed = true
+        for ff = math.max(0, f - 1), math.min(7, f + 1) do
+            if files[ff] > 0 then
+                local oppAdv = (c == W) and front[ff] or front[ff]
+                local fr = front[ff]
+                if c == W then
+                    if fr >= (rankOf(sq)) then passed = false; break end
+                else
+                    if fr <= (7 - rankOf(sq)) then passed = false; break end
+                end
+            end
+        end
+        if passed then
+            local adv = (c == W) and r or (7 - r)
+            score = score + 8 + adv * adv * 3
+        end
+    end
+
+    return score, nonPawn
+end
+
+local function evaluate(pos)
+    local sw, nw = evalSide(pos, W)
+    local sb, nb = evalSide(pos, B)
+    local score = sw - sb
+    local endgame = (nw + nb) < 1400
+
+    local tbl = endgame and PST_KING_END or PST_KING_MID
+    local wK, bK = pos.kings[1], pos.kings[2]
+    score = score + tbl[wK + 1] - tbl[mirror(bK) + 1]
+
+    -- rooks on open / semi-open files
+    for sq = 0, 63 do
+        local p = pos.b[sq]
+        if p and ptype(p) == ROOK then
+            local c = pcolor(p)
+            local f = fileOf(sq)
+            local own, opp = 0, 0
+            for r = 0, 7 do
+                local a = pos.b[r * 8 + f]
+                if a and ptype(a) == PAWN then
+                    if pcolor(a) == c then own = own + 1 else opp = opp + 1 end
+                end
+            end
+            local bonus = 0
+            if own == 0 and opp == 0 then bonus = 18
+            elseif own == 0 then bonus = 9 end
+            score = score + ((c == W) and bonus or -bonus)
+        end
+    end
+
+    -- pawn shield in the middlegame
+    if not endgame then
+        for c = 0, 1 do
+            local k = pos.kings[c + 1]
+            local f, r = fileOf(k), rankOf(k)
+            local dir = (c == W) and 1 or -1
+            local shield = 0
+            for df = -1, 1 do
+                local ff = f + df
+                if ff >= 0 and ff < 8 then
+                    local sq = (r + dir) * 8 + ff
+                    if sq >= 0 and sq < 64 and pos.b[sq] == pc(c, PAWN) then
+                        shield = shield + 10
+                    end
+                end
+            end
+            score = score + ((c == W) and shield or -shield)
+        end
+    end
+
+    score = score + ((pos.side == W) and 12 or -12)
+    return (pos.side == W) and score or -score
+end
+
+--==================================================================
+-- 3. SEARCH
+--==================================================================
+local MATE = 100000
+local INF = 16777216
+
+local TT_BITS = 17
+local TT_SIZE = 1048576
+local TT_MASK = TT_SIZE - 1
+local ttKey, ttMove, ttScore, ttDepth, ttFlag = {}, {}, {}, {}, {}
+
+local deadline = 0
+local nodes = 0
+local stopped = false
+local yieldBudget = 0
+local canYield = false
+
+local killers = {}
+for i = 0, 128 do killers[i] = { 0, 0 } end
+local history = {}
+for i = 0, 15 do
+    history[i] = {}
+    for j = 0, 63 do history[i][j] = 0 end
+end
+
+local function timeUp()
+    return os.clock() > deadline
+end
+
+local function tickNodes()
+    if yieldBudget > 0 then
+        yieldBudget = yieldBudget - 1
+    else
+        yieldBudget = 2400
+        if canYield then task.wait() end
+        if timeUp() then stopped = true end
+    end
+end
+
+local function moveScore(pos, m, ply, ttBest)
+    if m == ttBest then return 1000000 end
+    local to = mTo(m)
+    local victim = pos.b[to]
+    local score = 0
+    if victim then
+        local attacker = pos.b[mFrom(m)]
+        score = 100000 + VAL[ptype(victim)] * 10 - VAL[ptype(attacker)]
+    end
+    local promo = mPromo(m)
+    if promo ~= 0 then score = score + 900000 + VAL[promo] end
+    local k = killers[ply]
+    if m == k[1] then score = score + 800000
+    elseif m == k[2] then score = score + 790000 end
+    local p = pos.b[mFrom(m)]
+    if p then score = score + history[p][to] end
+    return score
+end
+
+local function sortMoves(pos, moves, ply, ttBest)
+    local n = #moves
+    if n < 2 then return end
+    local scores = {}
+    for i = 1, n do scores[i] = moveScore(pos, moves[i], ply, ttBest) end
+    for i = 2, n do
+        local m, s = moves[i], scores[i]
+        local j = i - 1
+        while j >= 1 and scores[j] < s do
+            moves[j + 1] = moves[j]
+            scores[j + 1] = scores[j]
+            j = j - 1
+        end
+        moves[j + 1] = m
+        scores[j + 1] = s
+    end
+end
+
+local quiesce
+
+local function quiesce(pos, alpha, beta, ply)
+    nodes = nodes + 1
+    tickNodes()
+    if stopped then return 0 end
+
+    local stand = evaluate(pos)
+    if stand >= beta then return beta end
+    if stand > alpha then alpha = stand end
+    if ply > 32 then return stand end
+
+    local moves = genPseudo(pos, true)
+    sortMoves(pos, moves, ply, 0)
+    local side = pos.side
+    local enemy = (side == W) and B or W
+    for i = 1, #moves do
+        local m = moves[i]
+        local undo = makeMove(pos, m)
+        if isAttacked(pos, pos.kings[side + 1], enemy) then
+            unmakeMove(pos, m, undo)
+        else
+            local sc = -quiesce(pos, -beta, -alpha, ply + 1)
+            unmakeMove(pos, m, undo)
+            if stopped then return 0 end
+            if sc >= beta then return beta end
+            if sc > alpha then alpha = sc end
+        end
+    end
+    return alpha
+end
+
+local function negamax(pos, depth, alpha, beta, ply, canNull)
+    if stopped then return 0 end
+
+    local key = pos.hash
+    local idx = band(key, TT_MASK)
+    local ttM = 0
+    if ttKey[idx] == key then
+        ttM = ttMove[idx] or 0
+        if ttDepth[idx] >= depth then
+            local sc = ttScore[idx]
+            local fl = ttFlag[idx]
+            if fl == 0 then return sc
+            elseif fl == 1 and sc >= beta then return sc
+            elseif fl == 2 and sc <= alpha then return sc end
+        end
+    end
+
+    local checked = inCheck(pos)
+    if checked and ply < 40 then depth = depth + 1 end
+    if depth <= 0 then
+        return quiesce(pos, alpha, beta, ply)
+    end
+
+    nodes = nodes + 1
+    tickNodes()
+    if stopped then return 0 end
+
+    if canNull and not checked and depth >= 3 and ply > 0 and beta < MATE - 400 and hasNonPawn(pos, pos.side) then
+        local epSave, hSave = pos.ep, pos.hash
+        if pos.ep >= 0 then pos.hash = bxor(pos.hash, ZE[fileOf(pos.ep)]) end
+        pos.side = (pos.side == W) and B or W
+        pos.ep = -1
+        pos.hash = bxor(pos.hash, ZS[1])
+        local sc = -negamax(pos, depth - 3, -beta, -beta + 1, ply + 1, false)
+        pos.side = (pos.side == W) and B or W
+        pos.ep = epSave
+        pos.hash = hSave
+        if stopped then return 0 end
+        if sc >= beta then return beta end
+    end
+
+    local moves = genPseudo(pos, false)
+    sortMoves(pos, moves, ply, ttM)
+
+    local side = pos.side
+    local enemy = (side == W) and B or W
+    local best = -INF
+    local bestMove = 0
+    local legalCount = 0
+    local origAlpha = alpha
+    local reduceBase = checked and 0 or 1
+
+    for i = 1, #moves do
+        local m = moves[i]
+        local undo = makeMove(pos, m)
+        if isAttacked(pos, pos.kings[side + 1], enemy) then
+            unmakeMove(pos, m, undo)
+        else
+            legalCount = legalCount + 1
+            local isCapture = undo[4] ~= nil
+            local red = 0
+            if depth >= 3 and legalCount > 3 and reduceBase > 0
+                and not isCapture and mPromo(m) == 0 then
+                red = 1
+                if depth >= 6 and legalCount > 8 then red = 2 end
+            end
+            local sc
+            if legalCount == 1 then
+                sc = -negamax(pos, depth - 1, -beta, -alpha, ply + 1, true)
+            else
+                sc = -negamax(pos, depth - 1 - red, -alpha - 1, -alpha, ply + 1, true)
+                if not stopped and sc > alpha and sc < beta then
+                    sc = -negamax(pos, depth - 1, -beta, -alpha, ply + 1, true)
+                end
+            end
+            unmakeMove(pos, m, undo)
+            if stopped then return 0 end
+            if sc > best then
+                best = sc
+                bestMove = m
+                if sc > alpha then
+                    alpha = sc
+                    if sc >= beta then
+                        if not isCapture then
+                            local k = killers[ply]
+                            if k[1] ~= m then k[2] = k[1]; k[1] = m end
+                            local p = pos.b[undo[1]]
+                            if p then history[p][undo[2]] = history[p][undo[2]] + depth * depth end
+                        end
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    if legalCount == 0 then
+        if checked then return -MATE + ply else return 0 end
+    end
+
+    local fl
+    if best <= origAlpha then fl = 2
+    elseif best >= beta then fl = 1
+    else fl = 0 end
+    ttKey[idx] = key
+    ttMove[idx] = bestMove
+    ttScore[idx] = best
+    ttDepth[idx] = depth
+    ttFlag[idx] = fl
+
+    return best
+end
+
+function E.search(fen, opt)
+    opt = opt or {}
+    local maxDepth = opt.depth or 64
+    local thinkTime = opt.time or 1.2
+    canYield = opt.yield ~= false
+
+    local pos = parseFen(fen)
+    nodes = 0
+    stopped = false
+    yieldBudget = 2400
+    deadline = os.clock() + thinkTime
+    for i = 0, 128 do killers[i][1] = 0; killers[i][2] = 0 end
+    for i = 0, 15 do
+        for j = 0, 63 do history[i][j] = 0 end
+    end
+
+    local rootMoves = genLegal(pos)
+    if #rootMoves == 0 then
+        return { move = nil, score = 0, depth = 0, nodes = 0, pv = {}, mate = nil, legal = {} }
+    end
+
+    local bestMove = rootMoves[1]
+    local bestScore = 0
+    local reached = 0
+    local pvDepth = {}
+
+    for depth = 1, maxDepth do
+        local alpha, beta = -INF, INF
+        local iterBest, iterScore = 0, -INF
+        local iterScores = {}
+
+        for i = 2, #rootMoves do
+            if rootMoves[i] == bestMove then
+                rootMoves[i], rootMoves[1] = rootMoves[1], rootMoves[i]
+                break
+            end
+        end
+
+        for i = 1, #rootMoves do
+            local m = rootMoves[i]
+            local undo = makeMove(pos, m)
+            local sc
+            if i == 1 then
+                sc = -negamax(pos, depth - 1, -beta, -alpha, 1, true)
+            else
+                sc = -negamax(pos, depth - 1, -alpha - 1, -alpha, 1, true)
+                if not stopped and sc > alpha then
+                    sc = -negamax(pos, depth - 1, -beta, -alpha, 1, true)
+                end
+            end
+            unmakeMove(pos, m, undo)
+            if stopped then break end
+            iterScores[m] = sc
+            if sc > iterScore then
+                iterScore = sc
+                iterBest = m
+                if sc > alpha then alpha = sc end
+            end
+        end
+
+        if stopped then break end
+        if iterBest ~= 0 then
+            bestMove = iterBest
+            bestScore = iterScore
+            reached = depth
+            table.sort(rootMoves, function(a, b)
+                return (iterScores[a] or -INF) > (iterScores[b] or -INF)
+            end)
+            pvDepth[depth] = bestMove
+        end
+        if math.abs(bestScore) > MATE - 200 then break end
+        if os.clock() > deadline then break end
+    end
+
+    local mate = nil
+    if math.abs(bestScore) > MATE - 1000 then
+        mate = (MATE - math.abs(bestScore) + 1) // 2
+        if bestScore < 0 then mate = -mate end
+    end
+
+    -- principal variation walk from the table
+    local pv = {}
+    local walkPos = parseFen(fen)
+    for _ = 1, 6 do
+        if stopped then break end
+        local idx = band(walkPos.hash, TT_MASK)
+        if ttKey[idx] ~= walkPos.hash then break end
+        local m = ttMove[idx]
+        if not m or m == 0 then break end
+        local legal = genLegal(walkPos)
+        local ok = false
+        for i = 1, #legal do
+            if legal[i] == m then ok = true; break end
+        end
+        if not ok then break end
+        pv[#pv + 1] = m
+        makeMove(walkPos, m)
+    end
+
+    return {
+        move = bestMove,
+        score = bestScore,
+        depth = reached,
+        nodes = nodes,
+        pv = pv,
+        mate = mate,
+        legal = rootMoves,
+    }
+end
+
+local function sqName(sq)
+    return string.char(97 + fileOf(sq)) .. tostring(rankOf(sq) + 1)
+end
+
+local function promoLetter(t)
+    if t == ROOK then return "r"
+    elseif t == BISHOP then return "b"
+    elseif t == KNIGHT then return "n"
+    elseif t == QUEEN then return "q" end
+    return nil
+end
+
+function E.describe(m)
+    if not m or m == 0 then return "?" end
+    local s = sqName(mFrom(m)) .. sqName(mTo(m))
+    local pl = promoLetter(mPromo(m))
+    if pl then s = s .. pl end
+    return s
+end
+
+--==================================================================
+-- 4. GAME BINDING
+--==================================================================
+
+-- Place gate. This file lives in the executor autoexec, so it boots in
+-- every game; it only arms inside Chess Battle. Detection is place id
+-- first, then the presence of the chess module tree (so a place id
+-- change still works).
+local CHESS_PLACE_IDS = {
+    [99228700827400] = true, -- Chess Battle
+}
+
+local function chessModules()
+    local rs = game:GetService("ReplicatedStorage")
+    local shared = rs:FindFirstChild("Shared")
+    local modules = shared and shared:FindFirstChild("Modules")
+    local chess = modules and modules:FindFirstChild("Chess")
+    if not chess then return nil end
+    local move = chess:FindFirstChild("ChessMove")
+    local fen = chess:FindFirstChild("ChessFen")
+    if move and fen then return chess end
+    return nil
+end
+
+local function waitForChess(timeout)
+    local t0 = os.clock()
+    local known = CHESS_PLACE_IDS[game.PlaceId] == true
+    local limit = known and timeout or math.min(timeout, 12)
+    while true do
+        local folder = chessModules()
+        if folder then return folder end
+        if os.clock() - t0 >= limit then return nil end
+        task.wait(0.25)
+    end
+end
+
+local chessFolder = waitForChess(30)
+if not chessFolder then
+    return string.format("chess god: dormant (place %d is not Chess Battle)", game.PlaceId)
+end
+print(string.format("[chess god] place %d detected", game.PlaceId))
+
+local ChessMove = require(chessFolder.ChessMove)
+local ChessFen = require(chessFolder.ChessFen)
+
+local pg = LP:WaitForChild("PlayerGui", 30)
+if not pg then
+    return "chess god: PlayerGui never loaded"
+end
+
+-- Captured in the plugin-identity thread. Spawned coroutines can lose the
+-- Plugin capability and refuse to resolve the global `Instance`; the
+-- upvalue keeps UI construction working from the background loop.
+local Instance = Instance
+
+local state = {
+    bv = nil,
+    lg = nil,
+    replica = nil,
+    status = "waiting for board",
+    evalText = "-",
+    bestText = "-",
+    depthText = "-",
+    pvText = "-",
+    clockText = "-",
+    oppText = "-",
+    thinkText = "-",
+    log = {},
+    enabled = true,
+    human = true,
+    autoNext = true,
+    depthCap = 64,
+    thinkMode = "rand",
+    thinkMin = 2.0,
+    thinkMax = 6.3,
+    thinkTime = 1.3,
+    mimicEnabled = true,
+    mimicSpread = 3.0,
+    impatient = true,
+    humanMax = 0.54,
+    minMoveTime = 0.15,
+    oppTimes = {},
+    oppStartAt = nil,
+    oppStartPly = nil,
+    clockInitial = nil,
+    matchKey = nil,
+    moves = 0,
+    lastError = nil,
+    lastSubmitPly = -1,
+    lastSubmitAt = 0,
+    lastNextAt = 0,
+    busy = false,
+    destroyed = false,
+    lastSettings = nil,
+    fallbackSettings = { BotId = "ForkKnox", ColorChoice = "White", TimeControlId = "Blitz3_2" },
+}
+
+local function log(msg)
+    table.insert(state.log, 1, msg)
+    while #state.log > 6 do table.remove(state.log) end
+end
+
+local function findInstances()
+    local bv, lg
+    local ok, gc = pcall(getgc, true)
+    if not ok then return nil, nil end
+    for _, v in ipairs(gc) do
+        if type(v) == "table" then
+            local mt = getrawmetatable(v)
+            if mt then
+                local idx = rawget(mt, "__index")
+                if type(idx) == "table" then
+                    if not lg and rawget(v, "Replica") ~= nil and type(rawget(idx, "_onBoardMove")) == "function" then
+                        lg = v
+                    elseif not bv and rawget(v, "Board") ~= nil and type(rawget(idx, "GetShownFen")) == "function" then
+                        bv = v
+                    end
+                end
+            end
+            if bv and lg then break end
+        end
+    end
+    return bv, lg
+end
+
+local function refreshBindings()
+    local bv, lg = findInstances()
+    if bv then state.bv = bv end
+    if lg then
+        state.lg = lg
+        state.replica = lg.Replica
+    end
+    return state.bv, state.lg
+end
+
+local function readFen()
+    local rep = state.replica
+    if rep then
+        local ok, pos = pcall(function() return rep:GetPosition() end)
+        if ok and pos then
+            local ok2, fen = pcall(function() return ChessFen.Serialize(pos) end)
+            if ok2 and type(fen) == "string" and #fen > 12 then return fen end
+        end
+    end
+    local bv = state.bv
+    if bv then
+        local ok, fen = pcall(function() return bv:GetShownFen() end)
+        if ok and type(fen) == "string" and #fen > 12 then return fen end
+    end
+    return nil
+end
+
+local function matchActive()
+    local rep = state.replica
+    if not rep then return false end
+    local ok, active = pcall(function() return rep:IsActive() end)
+    return ok and active == true
+end
+
+local function ourTurn()
+    local rep = state.replica
+    if not rep then return false end
+    local ok, turn = pcall(function() return rep:IsPlayerTurn() end)
+    return ok and turn == true
+end
+
+local function plyNow()
+    local rep = state.replica
+    if not rep then return 0 end
+    local ok, ply = pcall(function() return rep:GetPly() end)
+    if ok and type(ply) == "number" then return ply end
+    return 0
+end
+
+local function readyToMove()
+    local lg = state.lg
+    if not lg then return false end
+    if lg._pending ~= nil then return false end
+    if lg._isSyncing then return false end
+    if type(lg._premoves) == "table" and #lg._premoves > 0 then return false end
+    return true
+end
+
+local function gameLegalList()
+    local rep = state.replica
+    if not rep then return nil end
+    local ok, list = pcall(function()
+        local pos = rep:GetPosition()
+        local buf = {}
+        local count = pos:GenerateLegalMoves(buf)
+        local out = {}
+        for i = 1, count do
+            out[#out + 1] = ChessMove.ToUci(buf[i])
+        end
+        return out
+    end)
+    if ok and list and #list > 0 then return list end
+    return nil
+end
+
+local PROMO_TYPE = { n = 2, b = 3, r = 4, q = 5 }
+
+local function uciToGame(uci)
+    if type(uci) ~= "string" or #uci < 4 then return nil end
+    local function sq(name)
+        local f = string.byte(name:sub(1, 1)) - 97
+        local r = tonumber(name:sub(2, 2))
+        if not f or not r or f < 0 or f > 7 or r < 1 or r > 8 then return nil end
+        return (r - 1) * 16 + f
+    end
+    local from = sq(uci:sub(1, 2))
+    local to = sq(uci:sub(3, 4))
+    if not from or not to then return nil end
+    local promo = 0
+    if #uci >= 5 then promo = PROMO_TYPE[uci:sub(5, 5):lower()] or 0 end
+    return from, to, promo
+end
+
+local function submit(uci)
+    local lg = state.lg
+    if not lg then return false end
+    local from, to, promo = uciToGame(uci)
+    if not from or not to then return false end
+    local ok = pcall(function() lg:_onBoardMove(from, to, promo) end)
+    return ok
+end
+
+-- ------------------------------------------------------------------
+-- clock reading / opponent timing / think-time target
+-- ------------------------------------------------------------------
+local function sideName()
+    local rep = state.replica
+    local pc = rep and rep.PlayerColor
+    return (pc == 1) and "Black" or "White"
+end
+
+local function remainingFor(side)
+    local rep = state.replica
+    if not rep then return nil end
+    local clock = rep.Clock
+    if type(clock) ~= "table" then return nil end
+    local v = (side == "White") and clock.WhiteRemaining or clock.BlackRemaining
+    if type(v) ~= "number" then return nil end
+    if clock.RunningColor == side and type(clock.TurnStartedAt) == "number" then
+        local now = workspace:GetServerTimeNow()
+        v = v - (now - clock.TurnStartedAt)
+    end
+    return math.max(0, v)
+end
+
+local function myRemaining()
+    return remainingFor(sideName())
+end
+
+local function oppRemaining()
+    return remainingFor(sideName() == "White" and "Black" or "White")
+end
+
+local function timeControlBase()
+    local rep = state.replica
+    local id = rep and rep.TimeControlId
+    if type(id) ~= "string" or id == "Untimed" then return nil end
+    local minutes = id:match("(%d+)_%d+$")
+    if minutes then return tonumber(minutes) * 60 end
+    return nil
+end
+
+local function noteClock(rem)
+    if type(rem) ~= "number" then return end
+    local base = timeControlBase()
+    if base and base > 0 and base < 100000 then
+        if not state.clockInitial or state.clockInitial < base then state.clockInitial = base end
+    end
+    if not state.clockInitial or rem > state.clockInitial then state.clockInitial = rem end
+end
+
+local function matchKeyNow()
+    local rep = state.replica
+    if not rep then return nil end
+    local ok, id = pcall(function() return rep.MatchId end)
+    if ok and id ~= nil then return tostring(id) end
+    return nil
+end
+
+local function noteMatch()
+    local key = matchKeyNow()
+    if key and key ~= state.matchKey then
+        state.matchKey = key
+        state.oppTimes = {}
+        state.oppStartAt = nil
+        state.oppStartPly = nil
+        state.clockInitial = nil
+        state.lastSubmitPly = -1
+        state.moves = 0
+        state.log = {}
+    end
+end
+
+local function trackOpponent()
+    local rep = state.replica
+    if not rep or not matchActive() then
+        state.oppStartAt = nil
+        state.oppStartPly = nil
+        return
+    end
+    local ply = plyNow()
+    if ourTurn() then
+        if state.oppStartAt then
+            local dt = os.clock() - state.oppStartAt
+            if state.oppStartPly and ply ~= state.oppStartPly and dt >= 0.25 and dt <= 300 then
+                table.insert(state.oppTimes, dt)
+                while #state.oppTimes > 8 do table.remove(state.oppTimes, 1) end
+            end
+            state.oppStartAt = nil
+            state.oppStartPly = nil
+        end
+    elseif not state.oppStartAt then
+        state.oppStartAt = os.clock()
+        state.oppStartPly = ply
+    end
+end
+
+local function opponentAverage()
+    local n = #state.oppTimes
+    if n == 0 then return nil end
+    local sum = 0
+    for i = 1, n do sum = sum + state.oppTimes[i] end
+    return sum / n
+end
+
+-- Target think time:
+--   * mirror the opponent's observed move time, jittered by +-mimicSpread
+--   * when the clock is short, scale down hard so we never flag
+--   * when far ahead on time, allow a little more; when behind, hurry
+local function computeThinkTime()
+    local rem = myRemaining()
+    if rem then noteClock(rem) end
+    local orem = oppRemaining()
+
+    local base
+    if state.mimicEnabled then
+        base = opponentAverage()
+    end
+    if not base then
+        if state.thinkMode == "rand" then
+            local lo, hi = state.thinkMin, state.thinkMax
+            if hi < lo then lo, hi = hi, lo end
+            base = lo + math.random() * (hi - lo)
+        else
+            base = state.thinkTime
+        end
+    end
+
+    if state.mimicEnabled and base then
+        base = base + (math.random() * 2 - 1) * state.mimicSpread
+    end
+
+    if state.impatient and rem then
+        local init = state.clockInitial or timeControlBase()
+        local scale
+        if rem <= 5 then scale = 0.15
+        elseif rem <= 10 then scale = 0.28
+        elseif rem <= 20 then scale = 0.42
+        elseif rem <= 45 then scale = 0.6
+        elseif rem <= 90 then scale = 0.8
+        else scale = 1.0 end
+        if orem then
+            if orem > rem * 1.4 then
+                scale = scale * 0.7
+            elseif rem > orem * 1.6 then
+                scale = math.min(1, scale * 1.1)
+            end
+        end
+        if init and init > 0 then
+            local frac = math.clamp(rem / init, 0, 1)
+            scale = scale * (0.55 + 0.45 * frac)
+        end
+        base = base * scale
+        local cap = rem * 0.1
+        if base > cap then base = cap end
+    end
+
+    return math.clamp(base or 1.2, math.max(0.05, state.minMoveTime or 0.15), 20)
+end
+
+local function thinkAndMove()
+    if state.busy then return end
+    state.busy = true
+    local ok, err = pcall(function()
+        local fen = readFen()
+        if not fen then
+            state.status = "board not readable"
+            return
+        end
+        local beforePly = plyNow()
+
+        local budget = computeThinkTime()
+        state.thinkText = string.format("%.1fs", budget)
+        local extraWait = 0
+        if state.human then
+            extraWait = math.random() * math.max(0, state.humanMax)
+            if extraWait > budget * 0.4 then extraWait = budget * 0.4 end
+        end
+        local searchTime = math.max(0.18, budget - extraWait)
+
+        state.status = "thinking"
+        local t0 = os.clock()
+        local res = E.search(fen, { depth = state.depthCap, time = searchTime, yield = true })
+        local elapsed = os.clock() - t0
+
+        if state.destroyed then return end
+        if not res.move then
+            state.status = "no legal moves"
+            return
+        end
+
+        local uci = E.describe(res.move)
+        local legal = gameLegalList()
+        if legal then
+            local okMove = false
+            for i = 1, #legal do
+                if legal[i] == uci then okMove = true; break end
+            end
+            if not okMove then
+                local fallback = legal[math.random(1, #legal)]
+                state.lastError = "engine move " .. uci .. " illegal, played " .. fallback
+                uci = fallback
+            end
+        end
+
+        local scoreTxt
+        if res.mate then
+            scoreTxt = (res.mate > 0 and "M" or "-M") .. math.abs(res.mate)
+        else
+            scoreTxt = string.format("%+.2f", res.score / 100)
+        end
+        state.evalText = scoreTxt
+        state.bestText = uci:sub(1, 2) .. "-" .. uci:sub(3, 4) .. (#uci > 4 and ("=" .. uci:sub(5):upper()) or "")
+        state.depthText = string.format("d%d  %dk  %.2fs", res.depth, res.nodes // 1000, elapsed)
+
+        local pvNames = {}
+        for i = 1, math.min(#res.pv, 5) do
+            pvNames[#pvNames + 1] = E.describe(res.pv[i])
+        end
+        state.pvText = (#pvNames > 0) and table.concat(pvNames, " ") or "-"
+
+        if extraWait > 0 then task.wait(extraWait) end
+        if state.destroyed then return end
+        if not matchActive() or not ourTurn() then
+            state.status = "state changed, holding"
+            return
+        end
+
+        state.lastSubmitPly = beforePly
+        state.lastSubmitAt = os.clock()
+        local sent = submit(uci)
+        if not sent then
+            state.status = "submit failed"
+            log("submit failed " .. uci)
+            return
+        end
+
+        local advanced = false
+        for _ = 1, 20 do
+            task.wait(0.05)
+            if state.lg and state.lg._pending then advanced = true; break end
+            if plyNow() ~= beforePly then advanced = true; break end
+        end
+
+        if advanced then
+            state.moves = state.moves + 1
+            state.status = "move sent"
+            log("played " .. uci)
+        else
+            state.status = "move not registered"
+            log("retry " .. uci)
+        end
+    end)
+
+    if not ok then
+        state.lastError = tostring(err)
+        state.status = "error"
+    end
+    state.busy = false
+end
+
+local function tryAutoNext()
+    local lg = state.lg
+    if not lg or not state.autoNext then return end
+    if os.clock() - state.lastNextAt < 8 then return end
+    if lg._isStarting then return end
+    local rep = state.replica
+    if not rep then return end
+
+    local ok2, settings = pcall(function() return lg:GetRematchSettings() end)
+    if ok2 and type(settings) == "table" and next(settings) ~= nil then
+        state.lastSettings = settings
+    end
+
+    local ok, has = pcall(function() return rep:HasMatch() end)
+    local target = nil
+    if ok and has then
+        target = state.lastSettings
+    else
+        target = state.lastSettings or state.fallbackSettings
+    end
+    if not target then return end
+    if type(target) ~= "table" or next(target) == nil then return end
+
+    state.lastNextAt = os.clock()
+    pcall(function() lg:RequestStart(target, ok and has or false) end)
+    log(ok and has and "requested rematch" or "requested new game")
+end
+
+local function tick()
+    if not state.enabled then
+        state.status = "paused"
+        return
+    end
+
+    if not state.lg or not state.replica then
+        refreshBindings()
+        if not state.lg then
+            state.status = "waiting for board"
+            return
+        end
+    end
+
+    noteMatch()
+
+    if not matchActive() then
+        state.status = "no active game"
+        trackOpponent()
+        tryAutoNext()
+        return
+    end
+
+    trackOpponent()
+
+    local rem = myRemaining()
+    noteClock(rem)
+    state.clockText = rem and string.format("%.0fs", rem) or "-"
+    local avg = opponentAverage()
+    state.oppText = avg and string.format("%.1fs", avg) or "-"
+
+    if state.busy then return end
+    if not readyToMove() then
+        state.status = "syncing"
+        return
+    end
+    if not ourTurn() then
+        state.status = "opponent thinking"
+        return
+    end
+
+    local ply = plyNow()
+    if ply == state.lastSubmitPly and os.clock() - state.lastSubmitAt < 2.0 then
+        state.status = "confirming"
+        return
+    end
+
+    state.status = "your move"
+    thinkAndMove()
+end
+
+-- ------------------------------------------------------------------
+-- no board hidden: kill the game's focus concealment
+--   LiveGame._renderConcealment() -> Board:SetConcealed(true)
+--   FocusShield (board cover) + FocusOverlay (panel cover)
+--   plus a Chess_WindowFocus "away" report to the server
+-- ------------------------------------------------------------------
+local focusShield, focusOverlay
+
+local function grabFocusObjects()
+    local ok, s = pcall(function() return pg:FindFirstChild("FocusShield", true) end)
+    if ok then focusShield = s end
+    local ok2, o = pcall(function() return pg:FindFirstChild("FocusOverlay", true) end)
+    if ok2 then focusOverlay = o end
+end
+
+local function installNoConceal()
+    local bv, lg = findInstances()
+    if lg and not rawget(lg, "_cgNoConceal") then
+        local origRender = lg._renderConcealment
+        if type(origRender) == "function" then
+            -- report focused once so the server drops any away state,
+            -- then make every focus event a no-op
+            pcall(function()
+                lg._isWindowFocused = true
+                origRender(lg)
+            end)
+            rawset(lg, "_cgNoConceal", true)
+            rawset(lg, "_renderConcealment", function() end)
+        end
+    end
+    if bv and not rawget(bv, "_cgNoConceal") then
+        local origSet = bv.SetConcealed
+        if type(origSet) == "function" then
+            rawset(bv, "_cgNoConceal", true)
+            rawset(bv, "SetConcealed", function(self, _) return origSet(self, false) end)
+        end
+    end
+    grabFocusObjects()
+end
+
+--==================================================================
+-- 5. UI
+--==================================================================
+local ACCENT = Color3.fromRGB(126, 224, 166)
+local AMBER  = Color3.fromRGB(245, 154, 56)
+local MUTED  = Color3.fromRGB(184, 193, 207)
+local DIMTXT = Color3.fromRGB(140, 150, 164)
+
+local TweenService = game:GetService("TweenService")
+
+-- Matches the game's own switch: white knob slides 0.25 <-> 0.75 while an
+-- amber bar inside Clip/Fill slides out from the left to fill the track.
+local function paintSwitch(switch, on)
+    if not switch then return end
+    local knob = switch:FindFirstChild("Knob")
+    local clip = switch:FindFirstChild("Clip")
+    local fill = clip and clip:FindFirstChild("Fill")
+    local bar = fill and fill:FindFirstChild("Bar")
+    if knob then knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255) end
+    if bar then
+        bar.BackgroundColor3 = AMBER
+        bar.BackgroundTransparency = 0
+    end
+    if fill then
+        fill.ClipsDescendants = true
+        fill.Transparency = 1
+        fill.BackgroundTransparency = 1
+    end
+    if clip then clip.GroupTransparency = 0 end
+
+    local knobPos = UDim2.new(on and 0.75 or 0.25, 0, 0.5, 0)
+    local fillSize = UDim2.new(on and 1 or 0, 0, 1, 0)
+    local ok = pcall(function()
+        if knob then
+            TweenService:Create(knob, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                Position = knobPos,
+            }):Play()
+        end
+        if fill then
+            TweenService:Create(fill, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                Size = fillSize,
+            }):Play()
+        end
+    end)
+    if not ok then
+        if knob then knob.Position = knobPos end
+        if fill then fill.Size = fillSize end
+    end
+end
+
+local function onClick(button, fn)
+    -- Activated covers mouse, touch and gamepad in one shot
+    if typeof(button.Activated) == "RBXScriptSignal" then
+        button.Activated:Connect(fn)
+    else
+        button.MouseButton1Click:Connect(fn)
+    end
+end
+
+local function ensureHitbox(row)
+    local hit = row:FindFirstChild("Hitbox")
+    if hit and not hit:IsA("GuiButton") then
+        hit:Destroy()
+        hit = nil
+    end
+    if not hit then
+        hit = Instance.new("TextButton")
+        hit.Name = "Hitbox"
+        hit.BackgroundTransparency = 1
+        hit.Size = UDim2.fromScale(1, 1)
+        hit.Text = ""
+        hit.ZIndex = 5
+        hit.Parent = row
+    end
+    return hit
+end
+
+local function findAny(names, timeout)
+    local t0 = os.clock()
+    repeat
+        for i = 1, #names do
+            local c = pg:FindFirstChild(names[i])
+            if c then return c end
+        end
+        task.wait(0.2)
+    until os.clock() - t0 > timeout
+    return nil
+end
+
+local function clearOld()
+    local holder = pg
+    for _, root in ipairs({ pg, holder }) do
+        for _, c in ipairs(root:GetChildren()) do
+            if c.Name == "ChessGod" or c.Name == "ChessGodOld" then
+                pcall(function() c:Destroy() end)
+            end
+        end
+    end
+    -- panel buttons live inside the game's own Slot, not in our gui, so a
+    -- rebuild has to sweep them out of there too or they stack up
+    for _, gui in ipairs(pg:GetChildren()) do
+        local slot = gui:FindFirstChild("Slot")
+        if slot then
+            for _, c in ipairs(slot:GetChildren()) do
+                if c.Name == "ChessGodButton" then
+                    pcall(function() c:Destroy() end)
+                end
+            end
+        end
+    end
+end
+
+local function makeNativeUi()
+    local btnGui = findAny({ "ChessSettingsButton" }, 4)
+    local setGui = findAny({ "ChessSettings" }, 4)
+    if not (btnGui and setGui) then return nil end
+
+    local slot = btnGui:FindFirstChild("Slot")
+    local srcBtn = slot and slot:FindFirstChild("SettingsButton")
+    local main = setGui:FindFirstChild("Main")
+    local srcCard = main and main:FindFirstChild("Card")
+    local srcBody = srcCard and srcCard:FindFirstChild("Body")
+    local srcRow = srcBody and (srcBody:FindFirstChild("Enable premoves") or srcBody:FindFirstChild("Accept challenges"))
+    local srcSection = srcBody and (srcBody:FindFirstChild("MISCTitle") or srcBody:FindFirstChild("SectionTitle"))
+    local srcSlider = srcBody and (srcBody:FindFirstChild("Music") or srcBody:FindFirstChild("SFX") or srcBody:FindFirstChild("UI"))
+    if not (srcBtn and srcCard and srcBody and srcRow and srcSection) then return nil end
+
+    clearOld()
+
+    local gui = setGui:Clone()
+    gui.Name = "ChessGod"
+    gui.DisplayOrder = 999
+    gui.ResetOnSpawn = false
+    -- Keeping the game's own ScreenInsets and ignoring the topbar inset
+    -- would shift the panel up by the 58px inset. Respecting insets puts
+    -- logical pixels on identical screen pixels, so panel geometry can be
+    -- measured and placed in plain offsets.
+    gui.IgnoreGuiInset = false
+    gui.Enabled = true
+    gui.Parent = pg
+
+    local card = gui:FindFirstChild("Main") and gui.Main:FindFirstChild("Card")
+    local dim = gui:FindFirstChild("Dim")
+    if not card then
+        gui:Destroy()
+        return nil
+    end
+
+    card.Visible = false
+    card.Active = true
+    card.AnchorPoint = Vector2.new(0.5, 0.5)
+    card.Position = UDim2.new(0.5, 0, 0.5, 0)
+    card.Size = UDim2.new(0.9, 0, 0, 0)
+    card.ZIndex = 2
+
+    local viewport = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
+    local bodyHeight = math.clamp(viewport.Y - 300, 240, 470)
+    local cardMax = Vector2.new(480, math.min(viewport.Y - 40, 900))
+    local constraint = card:FindFirstChildOfClass("UISizeConstraint")
+    if constraint then constraint.MaxSize = cardMax end
+
+    local openPanel, closePanel
+
+    if dim then
+        dim.Visible = false
+        dim.ZIndex = 1
+        dim.BackgroundTransparency = 1
+        -- oversized so the dim reaches past the top bar and past the bottom
+        -- of the usable gui area on every screen
+        dim.Size = UDim2.new(1, 0, 1, 400)
+        dim.Position = UDim2.fromOffset(0, -200)
+        dim.AnchorPoint = Vector2.new(0, 0)
+        onClick(dim, function()
+            if closePanel then closePanel() end
+        end)
+    end
+
+    local mainFrame = card.Parent
+    if mainFrame and mainFrame:IsA("GuiObject") then
+        mainFrame.ZIndex = 2
+    end
+
+    local header = card:FindFirstChild("Header")
+    local title = header and header:FindFirstChild("Title")
+    if title then title.Text = "CHESS GOD" end
+    local closeBtn = header and header:FindFirstChild("CloseButton")
+    if closeBtn then
+        onClick(closeBtn, function()
+            if closePanel then closePanel() end
+        end)
+    end
+
+    local body = card:FindFirstChild("Body")
+    if not body then
+        gui:Destroy()
+        return nil
+    end
+    for _, c in ipairs(body:GetChildren()) do
+        if c:IsA("GuiObject") then c:Destroy() end
+    end
+    body.Size = UDim2.new(1, 0, 0, bodyHeight)
+    body.CanvasSize = UDim2.new(0, 0, 0, 0)
+    body.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    body.ScrollBarThickness = 3
+    body.ScrollingEnabled = true
+
+    local handles = { syncs = {} }
+    local order = 0
+    local function nextOrder()
+        order = order + 1
+        return order
+    end
+
+    local function addSection(text)
+        local s = srcSection:Clone()
+        s.Name = "Section_" .. text
+        s.Text = text
+        s.LayoutOrder = nextOrder()
+        s.Parent = body
+        return s
+    end
+
+    local function addRowShell(text)
+        local r = srcRow:Clone()
+        r.Name = text
+        r.Size = UDim2.new(1, 0, 0, 56)
+        r.LayoutOrder = nextOrder()
+        r.Parent = body
+        local label = r:FindFirstChild("Label")
+        if label then label.Text = text end
+        return r, label
+    end
+
+    local function addToggle(text, get, set)
+        local r, label = addRowShell(text)
+        local switch = r:FindFirstChild("Switch")
+        local function paint(v)
+            r:SetAttribute("On", v and true or false)
+            paintSwitch(switch, v)
+        end
+        paint(get())
+        onClick(ensureHitbox(r), function()
+            local v = not get()
+            set(v)
+            paint(v)
+        end)
+        handles.syncs[#handles.syncs + 1] = function() paint(get()) end
+        return r
+    end
+
+    local function addCycle(text, values, get, set, fmt)
+        local r, label = addRowShell(text)
+        local switch = r:FindFirstChild("Switch")
+        if switch then switch:Destroy() end
+        local function indexOf(v)
+            for i = 1, #values do
+                if values[i] == v then return i end
+            end
+            return 1
+        end
+        local function render()
+            local v = values[indexOf(get())]
+            label.Text = text .. "   " .. (fmt and fmt(v) or tostring(v))
+        end
+        render()
+        onClick(ensureHitbox(r), function()
+            local i = indexOf(get()) + 1
+            if i > #values then i = 1 end
+            set(values[i])
+            render()
+        end)
+        handles.syncs[#handles.syncs + 1] = render
+        return r
+    end
+
+    local function addAction(text, fn)
+        local r, label = addRowShell(text)
+        local switch = r:FindFirstChild("Switch")
+        if switch then switch:Destroy() end
+        onClick(ensureHitbox(r), function()
+            local ok, err = pcall(fn)
+            if not ok then log(tostring(err):sub(1, 60)) end
+        end)
+        return r
+    end
+
+    local function addInfo(size, wrapped)
+        local lbl = Instance.new("TextLabel")
+        lbl.Name = "Info"
+        lbl.BackgroundTransparency = 1
+        lbl.Size = UDim2.new(1, 0, 0, 14)
+        lbl.AutomaticSize = Enum.AutomaticSize.Y
+        lbl.Font = Enum.Font.GothamMedium
+        lbl.TextSize = size or 11
+        lbl.TextColor3 = MUTED
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextYAlignment = Enum.TextYAlignment.Top
+        lbl.TextWrapped = wrapped ~= false
+        lbl.LayoutOrder = nextOrder()
+        lbl.Parent = body
+        return lbl
+    end
+
+    -- Native slider row: Label top-left, Value top-right, Track with a white
+    -- knob and an amber fill underneath. Drag anywhere on the track.
+    local function addSlider(text, min, max, step, get, set, fmt)
+        local r = srcSlider:Clone()
+        r.Name = text
+        r.Size = UDim2.new(1, 0, 0, 68)
+        r.LayoutOrder = nextOrder()
+        r.Parent = body
+
+        local label = r:FindFirstChild("Label")
+        if label then label.Text = text end
+        local valueLbl = r:FindFirstChild("Value")
+
+        local track = r:FindFirstChild("Track")
+        local knob = track and track:FindFirstChild("Knob")
+        local clip = track and track:FindFirstChild("Clip")
+        local fill = clip and clip:FindFirstChild("Fill")
+        local bar = fill and fill:FindFirstChild("Bar")
+        local hit = r:FindFirstChild("Hitbox")
+        if knob then knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255) end
+        if bar then bar.BackgroundColor3 = AMBER end
+
+        local function render()
+            local v = math.clamp(tonumber(get()) or min, min, max)
+            local f = (max > min) and ((v - min) / (max - min)) or 0
+            if knob then knob.Position = UDim2.new(f, 0, 0.5, 0) end
+            if fill then
+                fill.ClipsDescendants = true
+                fill.Transparency = 1
+                fill.BackgroundTransparency = 1
+                fill.Size = UDim2.new(f, 0, 1, 0)
+            end
+            if clip then clip.GroupTransparency = 0 end
+            if valueLbl then
+                valueLbl.Text = fmt and fmt(v) or string.format("%.2f", v)
+            end
+        end
+
+        local function applyAt(x)
+            if not track then return end
+            local absX = track.AbsolutePosition.X
+            local w = track.AbsoluteSize.X
+            if w <= 1 then return end
+            local f = math.clamp((x - absX) / w, 0, 1)
+            local v = min + f * (max - min)
+            if step and step > 0 then
+                v = math.floor(v / step + 0.5) * step
+            end
+            set(math.clamp(v, min, max))
+            render()
+        end
+
+        local dragging = false
+        if hit then
+            hit.InputBegan:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.MouseButton1
+                    or input.UserInputType == Enum.UserInputType.Touch then
+                    dragging = true
+                    applyAt(input.Position.X)
+                end
+            end)
+            hit.InputEnded:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.MouseButton1
+                    or input.UserInputType == Enum.UserInputType.Touch then
+                    dragging = false
+                end
+            end)
+        end
+        UIS.InputChanged:Connect(function(input)
+            if not dragging then return end
+            if input.UserInputType == Enum.UserInputType.MouseMovement
+                or input.UserInputType == Enum.UserInputType.Touch then
+                applyAt(input.Position.X)
+            end
+        end)
+        UIS.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = false
+            end
+        end)
+
+        render()
+        handles.syncs[#handles.syncs + 1] = render
+        return r
+    end
+
+    addSection("BOT CONTROL")
+
+    addToggle("Auto play", function() return state.enabled end, function(v) state.enabled = v end)
+    addToggle("Auto next game", function() return state.autoNext end, function(v) state.autoNext = v end)
+    addAction("Rebind to board", function()
+        state.bv, state.lg, state.replica = nil, nil, nil
+        refreshBindings()
+        installNoConceal()
+        log("rebound")
+    end)
+    addAction("Reset timing sample", function()
+        state.oppTimes = {}
+        state.oppStartAt = nil
+        state.oppStartPly = nil
+        state.clockInitial = nil
+        log("timing reset")
+    end)
+
+    addSection("TIMING")
+
+    addToggle("Mimic opponent", function() return state.mimicEnabled end, function(v) state.mimicEnabled = v end)
+    addSlider("Mimic range", 0, 10, 0.1,
+        function() return state.mimicSpread end,
+        function(v) state.mimicSpread = v end,
+        function(v) return string.format("\194\177%.1fs", v) end)
+    addToggle("Clock impatience", function() return state.impatient end, function(v) state.impatient = v end)
+    addToggle("Human delays", function() return state.human end, function(v) state.human = v end)
+    addSlider("Human delay", 0, 1.5, 0.02,
+        function() return state.humanMax end,
+        function(v) state.humanMax = v end,
+        function(v) return string.format("%.2fs", v) end)
+    addCycle("Think mode", { "rand", "fixed" },
+        function() return state.thinkMode end,
+        function(v) state.thinkMode = v end,
+        function(v) return tostring(v) end)
+    addSlider("Random min", 0.2, 8, 0.1,
+        function() return state.thinkMin end,
+        function(v)
+            state.thinkMin = v
+            if state.thinkMax < v then state.thinkMax = v end
+        end,
+        function(v) return string.format("%.1fs", v) end)
+    addSlider("Random max", 0.2, 12, 0.1,
+        function() return state.thinkMax end,
+        function(v)
+            state.thinkMax = v
+            if state.thinkMin > v then state.thinkMin = v end
+        end,
+        function(v) return string.format("%.1fs", v) end)
+    addSlider("Fixed time", 0.2, 12, 0.1,
+        function() return state.thinkTime end,
+        function(v) state.thinkTime = v end,
+        function(v) return string.format("%.1fs", v) end)
+
+    addSection("ENGINE")
+
+    addSlider("Search depth", 8, 64, 1,
+        function() return state.depthCap end,
+        function(v) state.depthCap = math.floor(v) end,
+        function(v) return string.format("%d ply", math.floor(v)) end)
+    addSlider("Min move time", 0.05, 1.5, 0.05,
+        function() return state.minMoveTime end,
+        function(v) state.minMoveTime = v end,
+        function(v) return string.format("%.2fs", v) end)
+
+    addSection("STATE")
+
+    local statusLabel = addInfo(12)
+    local evalLabel = addInfo(11)
+    local bestLabel = addInfo(11)
+    local lineLabel = addInfo(10)
+    local clockLabel = addInfo(10)
+    local logLabel = addInfo(10)
+    handles.statusLabel = statusLabel
+    handles.evalLabel = evalLabel
+    handles.bestLabel = bestLabel
+    handles.lineLabel = lineLabel
+    handles.clockLabel = clockLabel
+    handles.logLabel = logLabel
+
+    -- The game slides its card up from below the screen by tweening the Main
+    -- container, so the clone does the same thing instead of moving the card
+    -- inside a container that is parked off-screen.
+    local closedPos = UDim2.new(0, 0, 1, 80)
+    local openPos = UDim2.fromOffset(0, 0)
+    local isOpen = false
+
+    card.Visible = true
+    if mainFrame and mainFrame:IsA("GuiObject") then
+        mainFrame.Position = closedPos
+    end
+
+    local function setDim(on)
+        if not dim then return end
+        local goal = on and 0.45 or 1
+        if on then dim.Visible = true end
+        local ok = pcall(function()
+            TweenService:Create(dim, TweenInfo.new(on and 0.28 or 0.2), {
+                BackgroundTransparency = goal,
+            }):Play()
+        end)
+        if not ok then dim.BackgroundTransparency = goal end
+        if not on then
+            task.delay(0.25, function()
+                if not isOpen and dim then dim.Visible = false end
+            end)
+        end
+    end
+
+    openPanel = function()
+        if isOpen then return end
+        isOpen = true
+        if mainFrame then mainFrame.Position = closedPos end
+        setDim(true)
+        local ok = pcall(function()
+            TweenService:Create(mainFrame, TweenInfo.new(0.38, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+                Position = openPos,
+            }):Play()
+        end)
+        if (not ok) and mainFrame then mainFrame.Position = openPos end
+    end
+
+    closePanel = function()
+        if not isOpen then return end
+        isOpen = false
+        setDim(false)
+        local ok = pcall(function()
+            TweenService:Create(mainFrame, TweenInfo.new(0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+                Position = closedPos,
+            }):Play()
+        end)
+        if (not ok) and mainFrame then mainFrame.Position = closedPos end
+    end
+
+    -- Top bar button: a clone of the game's own settings button, parented
+    -- into the exact same Slot. Same parent chain means the same insets, the
+    -- same top-bar slide animation and the same coordinate space, so the
+    -- offset beside it is identical on every resolution and display scale.
+    local btn = srcBtn:Clone()
+    btn.Name = "ChessGodButton"
+    btn.AnchorPoint = Vector2.new(0, 0)
+    btn.ZIndex = 10
+    btn.Parent = gui
+    local btnLabel = btn:FindFirstChild("Label")
+    if btnLabel then btnLabel.Text = "Chess God" end
+    local btnIcon = btn:FindFirstChild("Icon")
+    if btnIcon then btnIcon.ImageTransparency = 0.1 end
+
+    local btnHost = nil
+
+    local function attachButton()
+        local ok, parent = pcall(function() return srcBtn.Parent end)
+        if ok and parent and parent:IsA("GuiObject") then
+            for _, c in ipairs(parent:GetChildren()) do
+                if c ~= btn and c.Name == "ChessGodButton" then
+                    pcall(function() c:Destroy() end)
+                end
+            end
+            local ok2 = pcall(function() btn.Parent = parent end)
+            if ok2 and btn.Parent == parent then
+                btnHost = parent
+                return true
+            end
+        end
+        pcall(function() btn.Parent = gui end)
+        btnHost = gui
+        return false
+    end
+
+    local function dock()
+        if btn.Parent == nil then
+            attachButton()
+        end
+
+        -- if the game hides its own top bar (mid-match, disabled gui), keep
+        -- the button reachable in our own gui instead of vanishing with it
+        local okv, nativeOn = pcall(function() return btnGui.Enabled and srcBtn.Visible end)
+        if okv and not nativeOn then
+            if btn.Parent ~= gui then
+                pcall(function() btn.Parent = gui end)
+                btnHost = gui
+            end
+            btn.Size = UDim2.fromOffset(124, 44)
+            btn.Position = UDim2.fromOffset(158, 63)
+            return
+        end
+
+        if btnHost ~= nil and btn.Parent ~= btnHost and btn.Parent ~= gui then
+            attachButton()
+        end
+
+        local ok, pos, size = pcall(function() return srcBtn.Position, srcBtn.AbsoluteSize end)
+        local w, h = 124, 44
+        if ok and size and size.X >= 40 and size.Y >= 16 then
+            w, h = math.floor(size.X), math.floor(size.Y)
+        end
+        local gap = math.max(8, math.floor(h * 0.18))
+        btn.Size = UDim2.fromOffset(w, h)
+        if ok and pos then
+            -- directly to the RIGHT of the game's settings button
+            btn.Position = UDim2.new(
+                pos.X.Scale,
+                pos.X.Offset + w + gap,
+                pos.Y.Scale,
+                pos.Y.Offset
+            )
+        else
+            btn.Position = UDim2.fromOffset(158 + w + gap, 11)
+        end
+    end
+    attachButton()
+    dock()
+
+    local lastToggleAt = 0
+
+    onClick(btn, function()
+        local now = os.clock()
+        if now - lastToggleAt < 0.12 then return end
+        lastToggleAt = now
+        if isOpen then closePanel() else openPanel() end
+    end)
+
+    -- drag by the header
+    if header then
+        local dragging, dragStart, startPos = false, nil, nil
+        header.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = true
+                dragStart = input.Position
+                startPos = card.Position
+                input.Changed:Connect(function()
+                    if input.UserInputState == Enum.UserInputState.End then
+                        dragging = false
+                    end
+                end)
+            end
+        end)
+        UIS.InputChanged:Connect(function(input)
+            if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                local d = input.Position - dragStart
+                card.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end)
+    end
+
+    local lastViewport = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
+
+    local function layoutCard()
+        local vp = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or lastViewport
+        local bh = math.clamp(vp.Y - 300, 240, 470)
+        body.Size = UDim2.new(1, 0, 0, bh)
+        if constraint then
+            constraint.MaxSize = Vector2.new(480, math.min(vp.Y - 40, 900))
+        end
+        lastViewport = vp
+    end
+
+    return {
+        dead = false,
+        gui = gui,
+        card = card,
+        button = btn,
+        refresh = function()
+            pcall(dock)
+            local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
+            if vp and (math.abs(vp.X - lastViewport.X) > 1 or math.abs(vp.Y - lastViewport.Y) > 1) then
+                pcall(layoutCard)
+            end
+            for i = 1, #handles.syncs do pcall(handles.syncs[i]) end
+            statusLabel.Text = state.status
+            evalLabel.Text = "eval " .. state.evalText .. "    " .. state.depthText
+            bestLabel.Text = "best " .. state.bestText .. "    moves " .. state.moves
+            lineLabel.Text = "line " .. state.pvText
+            clockLabel.Text = "clock " .. state.clockText .. "   opp " .. state.oppText .. "   think " .. state.thinkText
+            logLabel.Text = state.lastError and ("! " .. state.lastError) or table.concat(state.log, "   ")
+        end,
+    }
+end
+
+local function makeFallbackUi()
+    local holder = pg
+    clearOld()
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "ChessGod"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 999
+    gui.Parent = holder
+
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.fromOffset(320, 380)
+    frame.Position = UDim2.fromOffset(20, 90)
+    frame.BackgroundColor3 = Color3.fromRGB(28, 33, 42)
+    frame.BorderSizePixel = 0
+    frame.Active = true
+    frame.Parent = gui
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 10)
+    corner.Parent = frame
+
+    local list = Instance.new("UIListLayout")
+    list.Padding = UDim.new(0, 6)
+    list.Parent = frame
+
+    local pad = Instance.new("UIPadding")
+    pad.PaddingTop = UDim.new(0, 10)
+    pad.PaddingBottom = UDim.new(0, 10)
+    pad.PaddingLeft = UDim.new(0, 10)
+    pad.PaddingRight = UDim.new(0, 10)
+    pad.Parent = frame
+
+    local function mkLabel(text, color, size, height)
+        local l = Instance.new("TextLabel")
+        l.Size = UDim2.new(1, 0, 0, height or 18)
+        l.BackgroundTransparency = 1
+        l.Font = Enum.Font.GothamMedium
+        l.TextSize = size or 11
+        l.TextColor3 = color or MUTED
+        l.TextXAlignment = Enum.TextXAlignment.Left
+        l.TextWrapped = true
+        l.Text = text
+        l.Parent = frame
+        return l
+    end
+
+    mkLabel("CHESS GOD", Color3.fromRGB(255, 255, 255), 14, 22)
+
+    local statusLabel = mkLabel("", MUTED, 11, 34)
+    local infoLabel = mkLabel("", DIMTXT, 10, 34)
+
+    local function mkToggle(text, get, set)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(1, 0, 0, 30)
+        b.BackgroundColor3 = Color3.fromRGB(36, 45, 56)
+        b.TextColor3 = Color3.fromRGB(255, 255, 255)
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 11
+        b.Text = text
+        b.Parent = frame
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 6)
+        c.Parent = b
+        local function paint()
+            b.Text = text .. (get() and "   ON" or "   OFF")
+            b.BackgroundColor3 = get() and Color3.fromRGB(44, 74, 58) or Color3.fromRGB(36, 45, 56)
+        end
+        paint()
+        onClick(b, function()
+            set(not get())
+            paint()
+        end)
+        return paint
+    end
+
+    local syncs = {}
+    syncs[#syncs + 1] = mkToggle("Auto play", function() return state.enabled end, function(v) state.enabled = v end)
+    syncs[#syncs + 1] = mkToggle("Mimic opponent", function() return state.mimicEnabled end, function(v) state.mimicEnabled = v end)
+    syncs[#syncs + 1] = mkToggle("Clock impatience", function() return state.impatient end, function(v) state.impatient = v end)
+    syncs[#syncs + 1] = mkToggle("Human delays", function() return state.human end, function(v) state.human = v end)
+    syncs[#syncs + 1] = mkToggle("Auto next game", function() return state.autoNext end, function(v) state.autoNext = v end)
+
+    local dragging, dragStart, startPos = false, nil, nil
+    frame.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    UIS.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local d = input.Position - dragStart
+            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end)
+
+    return {
+        dead = false,
+        gui = gui,
+        card = frame,
+        refresh = function()
+            for i = 1, #syncs do pcall(syncs[i]) end
+            statusLabel.Text = state.status .. "   eval " .. state.evalText .. "   " .. state.depthText
+            infoLabel.Text = "best " .. state.bestText .. "   moves " .. state.moves
+                .. "\nclock " .. state.clockText .. "   opp " .. state.oppText
+                .. "\n" .. (state.lastError or table.concat(state.log, "  "))
+        end,
+    }
+end
+
+local function makeUi(preferFallback)
+    local ok, res = xpcall(makeNativeUi, debug.traceback)
+    if ok and res then return res end
+    getgenv().__chessGodUiErr = ok and "native returned nil" or tostring(res)
+    if preferFallback then
+        local ok2, res2 = xpcall(makeFallbackUi, debug.traceback)
+        if ok2 and res2 then return res2 end
+        getgenv().__chessGodUiErr2 = ok2 and "fallback returned nil" or tostring(res2)
+    end
+    return nil
+end
+
+--==================================================================
+-- 6. BOOT
+--==================================================================
+local function neutralizeStale(currentGui)
+    local mine = state
+    local gcTabs = getgc(true)
+    local disabled = 0
+    for _, v in ipairs(gcTabs) do
+        if type(v) == "table" and v ~= mine then
+            local e = rawget(v, "enabled")
+            local m = rawget(v, "thinkMode")
+            local l = rawget(v, "log")
+            if type(e) == "boolean" and type(m) == "string" and type(l) == "table" then
+                local ok = pcall(function()
+                    v.enabled = false
+                    v.destroyed = true
+                end)
+                if ok then disabled = disabled + 1 end
+            end
+        end
+    end
+    local holder = pg
+    local hidden = 0
+    for _, g in ipairs(holder:GetChildren()) do
+        if g.Name == "ChessGod" and g ~= currentGui then
+            g.Enabled = false
+            g.Name = "ChessGodOld"
+            hidden = hidden + 1
+        end
+    end
+    return disabled, hidden
+end
+
+refreshBindings()
+installNoConceal()
+
+local bootAt = os.clock()
+local uiRef = makeUi(false)
+local staleStates, staleGuis = neutralizeStale(uiRef and uiRef.gui)
+
+local stopLoop = false
+getgenv().ChessGod = {
+    state = state,
+    engine = E,
+    stop = function() stopLoop = true end,
+    Destroy = function()
+        stopLoop = true
+        state.destroyed = true
+        if uiRef and uiRef.button then pcall(function() uiRef.button:Destroy() end) end
+        if uiRef and uiRef.gui then pcall(function() uiRef.gui:Destroy() end) end
+    end,
+}
+
+task.spawn(function()
+    local loopOk, loopErr = pcall(function()
+        local uiAcc = 0
+        local bindAcc = 0
+        while not stopLoop do
+            task.wait(0.2)
+            uiAcc = uiAcc + 0.2
+            bindAcc = bindAcc + 0.2
+
+            if focusShield and focusShield.Visible then focusShield.Visible = false end
+            if focusOverlay and focusOverlay.Visible then focusOverlay.Visible = false end
+
+            local ok, err = pcall(tick)
+            if not ok then
+                state.status = "error"
+                state.lastError = tostring(err):sub(1, 90)
+            end
+
+            if not uiRef or not uiRef.gui or uiRef.gui.Parent == nil then
+                local rebuilt = makeUi(os.clock() - bootAt > 20)
+                if rebuilt then uiRef = rebuilt end
+            elseif uiAcc >= 0.3 then
+                uiAcc = 0
+                local rok, rerr = pcall(uiRef.refresh)
+                if not rok then getgenv().__chessGodRefreshErr = tostring(rerr) end
+            end
+
+            if bindAcc >= 5 then
+                bindAcc = 0
+                if not state.lg or not state.replica then refreshBindings() end
+                pcall(installNoConceal)
+            end
+        end
+    end)
+    if not loopOk then
+        getgenv().__chessGodLoopErr = tostring(loopErr)
+    end
+end)
+
+log("armed")
+return "chess god armed"
