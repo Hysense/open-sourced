@@ -22,9 +22,36 @@ if getgenv().ChessGod and getgenv().ChessGod.Destroy then
 end
 
 local Players = game:GetService("Players")
+
+-- Autoexec fires the instant the executor injects, which on a cold join lands
+-- while the client is still streaming the place in. Everything below reads
+-- game state and the match replica, so boot only after the client reports
+-- loaded and the local player has a PlayerGui, then settle for a further
+-- second so a join/teleport packet can't race the first read.
+do
+    local loadDeadline = os.clock() + 180
+    while not game:IsLoaded() and os.clock() < loadDeadline do
+        task.wait(0.2)
+    end
+    local guiDeadline = os.clock() + 60
+    while os.clock() < guiDeadline do
+        local p = Players.LocalPlayer
+        if p and p:FindFirstChild("PlayerGui") then break end
+        task.wait(0.25)
+    end
+    task.wait(1)
+end
+
 local UIS     = game:GetService("UserInputService")
 local RS      = game:GetService("ReplicatedStorage")
 local LP      = Players.LocalPlayer
+if not LP then
+    local lpDeadline = os.clock() + 30
+    while not Players.LocalPlayer and os.clock() < lpDeadline do
+        task.wait(0.1)
+    end
+    LP = Players.LocalPlayer
+end
 
 local bxor = bit32.bxor
 local band = bit32.band
@@ -1097,6 +1124,7 @@ local state = {
     impatient = true,
     humanMax = 0.54,
     minMoveTime = 0.15,
+    uiPos = nil,
     oppTimes = {},
     oppStartAt = nil,
     oppStartPly = nil,
@@ -1116,6 +1144,102 @@ local state = {
 local function log(msg)
     table.insert(state.log, 1, msg)
     while #state.log > 6 do table.remove(state.log) end
+end
+
+-- ------------------------------------------------------------------
+-- settings persistence: everything the panel controls plus the panel's
+-- dragged position, written to a json file in the executor workspace and
+-- restored on the next load
+-- ------------------------------------------------------------------
+local SETTINGS_FILE = "ChessGod_settings.json"
+local PERSIST_KEYS = {
+    "enabled", "autoNext", "depthCap", "thinkMode", "thinkMin", "thinkMax",
+    "thinkTime", "mimicEnabled", "mimicSpread", "impatient", "human",
+    "humanMax", "minMoveTime",
+}
+
+local function haveFileApi()
+    return type(writefile) == "function" and type(readfile) == "function"
+end
+
+local function settingsSnapshot()
+    local t = {}
+    for _, k in ipairs(PERSIST_KEYS) do t[k] = state[k] end
+    t.uiPos = state.uiPos
+    return t
+end
+
+local function settingsSignature(t)
+    local parts = {}
+    for _, k in ipairs(PERSIST_KEYS) do
+        local v = t[k]
+        if type(v) == "number" then
+            parts[#parts + 1] = string.format("%s=%.4f", k, v)
+        else
+            parts[#parts + 1] = k .. "=" .. tostring(v)
+        end
+    end
+    if type(t.uiPos) == "table" then
+        parts[#parts + 1] = string.format("ui=%d,%d", t.uiPos.x or 0, t.uiPos.y or 0)
+    end
+    return table.concat(parts, "|")
+end
+
+local savedSignature = nil
+
+local function loadSettings()
+    if not haveFileApi() or type(isfile) ~= "function" then return false end
+    local existsOk, exists = pcall(isfile, SETTINGS_FILE)
+    if not existsOk or not exists then return false end
+    local readOk, raw = pcall(readfile, SETTINGS_FILE)
+    if not readOk or type(raw) ~= "string" or #raw < 2 then return false end
+    local decoded
+    local decodeOk = pcall(function()
+        decoded = game:GetService("HttpService"):JSONDecode(raw)
+    end)
+    if not decodeOk or type(decoded) ~= "table" then return false end
+
+    for _, k in ipairs(PERSIST_KEYS) do
+        local v = decoded[k]
+        if type(v) == "number" or type(v) == "boolean" or type(v) == "string" then
+            if type(state[k]) == type(v) then
+                state[k] = v
+            end
+        end
+    end
+    local pos = decoded.uiPos
+    if type(pos) == "table" and type(pos.x) == "number" and type(pos.y) == "number" then
+        state.uiPos = { x = pos.x, y = pos.y }
+    end
+    savedSignature = settingsSignature(settingsSnapshot())
+    return true
+end
+
+local function saveSettings(force)
+    if not haveFileApi() then return false end
+    local snap = settingsSnapshot()
+    local sig = settingsSignature(snap)
+    if not force and sig == savedSignature then return false end
+    savedSignature = sig
+    local encoded
+    local ok = pcall(function()
+        encoded = game:GetService("HttpService"):JSONEncode(snap)
+    end)
+    if not ok or type(encoded) ~= "string" then return false end
+    return (pcall(writefile, SETTINGS_FILE, encoded))
+end
+
+-- Every control change funnels through here. Writes are coalesced over a
+-- short window so dragging a slider doesn't hit the disk sixty times a
+-- second, but a single click or a slider release lands almost instantly.
+local saveQueued = false
+local function requestSave()
+    if saveQueued then return end
+    saveQueued = true
+    task.delay(0.25, function()
+        saveQueued = false
+        pcall(saveSettings, true)
+    end)
 end
 
 local function findInstances()
@@ -1776,6 +1900,12 @@ local function makeNativeUi()
     card.Size = UDim2.new(0.9, 0, 0, 0)
     card.ZIndex = 2
 
+    if type(state.uiPos) == "table"
+        and type(state.uiPos.x) == "number"
+        and type(state.uiPos.y) == "number" then
+        card.Position = UDim2.new(0.5, state.uiPos.x, 0.5, state.uiPos.y)
+    end
+
     local viewport = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
     local bodyHeight = math.clamp(viewport.Y - 300, 240, 470)
     local cardMax = Vector2.new(480, math.min(viewport.Y - 40, 900))
@@ -1866,6 +1996,7 @@ local function makeNativeUi()
             local v = not get()
             set(v)
             paint(v)
+            requestSave()
         end)
         handles.syncs[#handles.syncs + 1] = function() paint(get()) end
         return r
@@ -1891,6 +2022,7 @@ local function makeNativeUi()
             if i > #values then i = 1 end
             set(values[i])
             render()
+            requestSave()
         end)
         handles.syncs[#handles.syncs + 1] = render
         return r
@@ -1974,6 +2106,7 @@ local function makeNativeUi()
             end
             set(math.clamp(v, min, max))
             render()
+            requestSave()
         end
 
         local dragging = false
@@ -2244,6 +2377,8 @@ local function makeNativeUi()
                 input.Changed:Connect(function()
                     if input.UserInputState == Enum.UserInputState.End then
                         dragging = false
+                        state.uiPos = { x = card.Position.X.Offset, y = card.Position.Y.Offset }
+                        pcall(saveSettings, true)
                     end
                 end)
             end
@@ -2363,6 +2498,7 @@ local function makeFallbackUi()
         onClick(b, function()
             set(not get())
             paint()
+            requestSave()
         end)
         return paint
     end
@@ -2451,8 +2587,24 @@ local function neutralizeStale(currentGui)
     return disabled, hidden
 end
 
+-- The panel is a clone of the game's own settings shell, which streams in
+-- after the place finishes loading. Hold the first UI build until that shell
+-- exists so the native path is taken instead of the fallback.
+do
+    local shellDeadline = os.clock() + 45
+    while os.clock() < shellDeadline do
+        if pg:FindFirstChild("ChessSettingsButton") and pg:FindFirstChild("ChessSettings") then
+            break
+        end
+        task.wait(0.25)
+    end
+end
+
 refreshBindings()
 installNoConceal()
+
+local restoredSettings = loadSettings()
+if restoredSettings then log("settings restored") end
 
 local bootAt = os.clock()
 local uiRef = makeUi(false)
@@ -2462,10 +2614,17 @@ local stopLoop = false
 getgenv().ChessGod = {
     state = state,
     engine = E,
-    stop = function() stopLoop = true end,
+    saveSettings = saveSettings,
+    requestSave = requestSave,
+    loadSettings = loadSettings,
+    stop = function()
+        pcall(saveSettings, true)
+        stopLoop = true
+    end,
     Destroy = function()
         stopLoop = true
         state.destroyed = true
+        pcall(saveSettings, true)
         if uiRef and uiRef.button then pcall(function() uiRef.button:Destroy() end) end
         if uiRef and uiRef.gui then pcall(function() uiRef.gui:Destroy() end) end
     end,
@@ -2475,10 +2634,17 @@ task.spawn(function()
     local loopOk, loopErr = pcall(function()
         local uiAcc = 0
         local bindAcc = 0
+        local saveAcc = 0
         while not stopLoop do
             task.wait(0.2)
             uiAcc = uiAcc + 0.2
             bindAcc = bindAcc + 0.2
+            saveAcc = saveAcc + 0.2
+
+            if saveAcc >= 1.5 then
+                saveAcc = 0
+                pcall(saveSettings, false)
+            end
 
             if focusShield and focusShield.Visible then focusShield.Visible = false end
             if focusOverlay and focusOverlay.Visible then focusOverlay.Visible = false end
