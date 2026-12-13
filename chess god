@@ -65,6 +65,12 @@ local W, B = 0, 1
 local PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING = 1, 2, 3, 4, 5, 6
 local VAL = { 100, 320, 335, 500, 950, 20000 }
 
+-- Phase weights and the per-square material tables are filled in section 2,
+-- but makeMove and parseFen both touch them, so the names have to exist here.
+local PHASE_ADD = { 0, 1, 1, 2, 4, 0 }
+local PHASE_MAX = 24
+local PSTW_MG, PSTW_EG, PSTB_MG, PSTB_EG = {}, {}, {}, {}
+
 local function pc(color, t) return color * 8 + t end
 local function pcolor(p) return p // 8 end
 local function ptype(p) return p % 8 end
@@ -105,6 +111,36 @@ for sq = 0, 63 do
     end
 end
 
+-- Sliding rays, pre-built. For every square each direction owns the list of
+-- squares it passes through in order, so both the generator and the attack
+-- test walk one flat array instead of doing file/rank arithmetic per step.
+local function buildRays(dirs)
+    local rays = {}
+    for sq = 0, 63 do
+        local f0, r0 = fileOf(sq), rankOf(sq)
+        local all = {}
+        for di = 1, #dirs do
+            local d = dirs[di]
+            local ray = {}
+            local f, r = f0 + d[1], r0 + d[2]
+            while f >= 0 and f < 8 and r >= 0 and r < 8 do
+                ray[#ray + 1] = r * 8 + f
+                f, r = f + d[1], r + d[2]
+            end
+            all[#all + 1] = ray
+        end
+        rays[sq] = all
+    end
+    return rays
+end
+
+local SLIDE = { [BISHOP] = buildRays(BISHOP_D), [ROOK] = buildRays(ROOK_D) }
+SLIDE[QUEEN] = {}
+for sq = 0, 63 do
+    local b, r = SLIDE[BISHOP][sq], SLIDE[ROOK][sq]
+    SLIDE[QUEEN][sq] = { b[1], b[2], b[3], b[4], r[1], r[2], r[3], r[4] }
+end
+
 -- Zobrist
 math.randomseed(20251211)
 local ZP, ZC, ZE, ZS = {}, {}, {}, {}
@@ -126,14 +162,68 @@ CASTLE_MASK[60] = 3
 CASTLE_MASK[56] = 11
 CASTLE_MASK[63] = 7
 
+-- Which squares share a rank, file or diagonal. A move out of an aligned
+-- square is the only quiet move that can uncover the king, so the full
+-- attack scan after makeMove is skipped for everything else.
+local ALIGNED = {}
+for a = 0, 63 do
+    local af, ar = a % 8, a // 8
+    local row = {}
+    for b = 0, 63 do
+        local df, dr = af - b % 8, ar - b // 8
+        if df < 0 then df = -df end
+        if dr < 0 then dr = -dr end
+        row[b] = (df == 0 or dr == 0 or df == dr)
+    end
+    ALIGNED[a] = row
+end
+
 local function newPos()
     return {
         b = {}, side = W, castle = 15, ep = -1, half = 0, full = 1,
         kings = { 4, 60 }, hash = 0,
+        -- lst[id] holds the squares of one colour/type pair (id = color*8+type)
+        -- so move generation and evaluation never scan 64 squares.
+        lst = {}, lidx = {}, lid = {},
+        mw = 0, ew = 0, mb = 0, eb = 0, ph = 0,
     }
 end
 
+local function lstAdd(pos, sq, id)
+    local l = pos.lst[id]
+    local n = (l and l.n or 0) + 1
+    if not l then l = { n = 0, s = {} }; pos.lst[id] = l end
+    l.n = n
+    l.s[n] = sq
+    pos.lidx[sq] = n
+    pos.lid[sq] = id
+end
+
+-- Swap-remove: order inside a list carries no meaning, so the last entry
+-- slides into the hole and both index maps stay O(1).
+local function lstRemove(pos, sq)
+    local id = pos.lid[sq]
+    local l = pos.lst[id]
+    local i = pos.lidx[sq]
+    local n = l.n
+    local last = l.s[n]
+    l.s[i] = last
+    pos.lidx[last] = i
+    l.s[n] = nil
+    l.n = n - 1
+    pos.lid[sq] = nil
+    pos.lidx[sq] = nil
+end
+
 local PIECE_CHARS = { p = PAWN, n = KNIGHT, b = BISHOP, r = ROOK, q = QUEEN, k = KING }
+local FENX = {
+    charByType = { "p", "n", "b", "r", "q", "k" },
+    promo = { q = QUEEN, r = ROOK, b = BISHOP, n = KNIGHT },
+    sq = {},
+}
+for sq = 0, 63 do
+    FENX.sq[string.char(97 + sq % 8) .. tostring(sq // 8 + 1)] = sq
+end
 
 local function parseFen(fen)
     local pos = newPos()
@@ -188,6 +278,24 @@ local function parseFen(fen)
     if pos.ep >= 0 then h = bxor(h, ZE[fileOf(pos.ep)]) end
     if pos.side == B then h = bxor(h, ZS[1]) end
     pos.hash = h
+
+    for id = 0, 15 do pos.lst[id] = { n = 0, s = {} } end
+    for sq = 0, 63 do
+        local p = pos.b[sq]
+        if p then
+            local c = pcolor(p)
+            local t = ptype(p)
+            lstAdd(pos, sq, c * 8 + t)
+            if c == W then
+                pos.mw = pos.mw + PSTW_MG[t][sq + 1]
+                pos.ew = pos.ew + PSTW_EG[t][sq + 1]
+            else
+                pos.mb = pos.mb + PSTB_MG[t][sq + 1]
+                pos.eb = pos.eb + PSTB_EG[t][sq + 1]
+            end
+            pos.ph = pos.ph + PHASE_ADD[t]
+        end
+    end
     return pos
 end
 
@@ -216,10 +324,11 @@ local function isAttacked(pos, sq, by)
         if bb[targets[i]] == pc(by, KING) then return true end
     end
 
-    for _, d in ipairs(BISHOP_D) do
-        local f, r = f0 + d[1], r0 + d[2]
-        while f >= 0 and f < 8 and r >= 0 and r < 8 do
-            local p = bb[r * 8 + f]
+    local diagRays, orthRays = SLIDE[BISHOP][sq], SLIDE[ROOK][sq]
+    for ri = 1, 4 do
+        local ray = diagRays[ri]
+        for i = 1, #ray do
+            local p = bb[ray[i]]
             if p then
                 if pcolor(p) == by then
                     local t = ptype(p)
@@ -227,13 +336,12 @@ local function isAttacked(pos, sq, by)
                 end
                 break
             end
-            f, r = f + d[1], r + d[2]
         end
     end
-    for _, d in ipairs(ROOK_D) do
-        local f, r = f0 + d[1], r0 + d[2]
-        while f >= 0 and f < 8 and r >= 0 and r < 8 do
-            local p = bb[r * 8 + f]
+    for ri = 1, 4 do
+        local ray = orthRays[ri]
+        for i = 1, #ray do
+            local p = bb[ray[i]]
             if p then
                 if pcolor(p) == by then
                     local t = ptype(p)
@@ -241,11 +349,18 @@ local function isAttacked(pos, sq, by)
                 end
                 break
             end
-            f, r = f + d[1], r + d[2]
         end
     end
     return false
 end
+
+-- Undo records come from a pooled stack instead of a fresh table per move.
+-- make/unmake is strictly LIFO and every caller keeps the handle it was
+-- given, so the pool only ever needs as many entries as the deepest search.
+-- Allocating a table per move would put the garbage collector inside the
+-- inner loop, which is the single most expensive thing in this search.
+local undoPool = {}
+local undoTop = 0
 
 local function makeMove(pos, m)
     local from, to, promo, flag = mFrom(m), mTo(m), mPromo(m), mFlag(m)
@@ -256,11 +371,20 @@ local function makeMove(pos, m)
     local capSq = to
     if flag == 2 then capSq = (color == W) and (to - 8) or (to + 8) end
     local captured = bb[capSq]
+    local capT = captured and ptype(captured) or 0
 
-    local undo = {
-        from, to, piece, captured, capSq,
-        pos.castle, pos.ep, pos.half, pos.hash, pos.kings[1], pos.kings[2],
-    }
+    undoTop = undoTop + 1
+    local undo = undoPool[undoTop]
+    if not undo then
+        undo = {}
+        undoPool[undoTop] = undo
+    end
+    undo[1], undo[2], undo[3], undo[4], undo[5] = from, to, piece, captured, capSq
+    undo[6], undo[7], undo[8], undo[9] = pos.castle, pos.ep, pos.half, pos.hash
+    undo[10], undo[11] = pos.kings[1], pos.kings[2]
+    undo[12], undo[13] = pos.mw, pos.ew
+    undo[14], undo[15] = pos.mb, pos.eb
+    undo[16] = pos.ph
 
     local h = pos.hash
     if pos.ep >= 0 then h = bxor(h, ZE[fileOf(pos.ep)]) end
@@ -268,16 +392,37 @@ local function makeMove(pos, m)
     if captured then h = bxor(h, ZP[captured][capSq]) end
 
     bb[from] = nil
-    bb[to] = piece
-    if flag == 2 then bb[capSq] = nil end
+    if captured then bb[capSq] = nil end
+    lstRemove(pos, from)
+    if captured then lstRemove(pos, capSq) end
 
+    local newT = moving
     if promo ~= 0 and moving == PAWN then
-        local np = pc(color, promo)
-        bb[to] = np
-        h = bxor(h, ZP[np][to])
-    else
-        h = bxor(h, ZP[piece][to])
+        newT = promo
+        piece = pc(color, promo)
     end
+    bb[to] = piece
+    lstAdd(pos, to, color * 8 + newT)
+    h = bxor(h, ZP[piece][to])
+
+    if color == W then
+        pos.mw = pos.mw - PSTW_MG[moving][from + 1] + PSTW_MG[newT][to + 1]
+        pos.ew = pos.ew - PSTW_EG[moving][from + 1] + PSTW_EG[newT][to + 1]
+        if captured then
+            pos.mb = pos.mb - PSTB_MG[capT][capSq + 1]
+            pos.eb = pos.eb - PSTB_EG[capT][capSq + 1]
+        end
+    else
+        pos.mb = pos.mb - PSTB_MG[moving][from + 1] + PSTB_MG[newT][to + 1]
+        pos.eb = pos.eb - PSTB_EG[moving][from + 1] + PSTB_EG[newT][to + 1]
+        if captured then
+            pos.mw = pos.mw - PSTW_MG[capT][capSq + 1]
+            pos.ew = pos.ew - PSTW_EG[capT][capSq + 1]
+        end
+    end
+    local ph = pos.ph - PHASE_ADD[moving] + PHASE_ADD[newT]
+    if captured then ph = ph - PHASE_ADD[capT] end
+    pos.ph = ph
 
     if flag == 3 then
         local rookFrom, rookTo
@@ -289,8 +434,17 @@ local function makeMove(pos, m)
         local rp = pc(color, ROOK)
         bb[rookFrom] = nil
         bb[rookTo] = rp
+        lstRemove(pos, rookFrom)
+        lstAdd(pos, rookTo, color * 8 + ROOK)
         h = bxor(h, ZP[rp][rookFrom])
         h = bxor(h, ZP[rp][rookTo])
+        if color == W then
+            pos.mw = pos.mw - PSTW_MG[ROOK][rookFrom + 1] + PSTW_MG[ROOK][rookTo + 1]
+            pos.ew = pos.ew - PSTW_EG[ROOK][rookFrom + 1] + PSTW_EG[ROOK][rookTo + 1]
+        else
+            pos.mb = pos.mb - PSTB_MG[ROOK][rookFrom + 1] + PSTB_MG[ROOK][rookTo + 1]
+            pos.eb = pos.eb - PSTB_EG[ROOK][rookFrom + 1] + PSTB_EG[ROOK][rookTo + 1]
+        end
     end
 
     if moving == KING then pos.kings[color + 1] = to end
@@ -318,19 +472,31 @@ local function unmakeMove(pos, m, undo)
     local from, to, flag = undo[1], undo[2], mFlag(m)
     local piece, captured, capSq = undo[3], undo[4], undo[5]
     local color = pcolor(piece)
+    local moving = ptype(piece)
 
+    -- whatever sits on 'to' now (a promoted piece included) leaves the board
+    lstRemove(pos, to)
     bb[to] = nil
-    bb[from] = piece
-    if captured then bb[capSq] = captured end
 
     if flag == 3 then
         if to > from then
+            lstRemove(pos, from + 1)
             bb[from + 1] = nil
             bb[from + 3] = pc(color, ROOK)
+            lstAdd(pos, from + 3, color * 8 + ROOK)
         else
+            lstRemove(pos, from - 1)
             bb[from - 1] = nil
             bb[from - 4] = pc(color, ROOK)
+            lstAdd(pos, from - 4, color * 8 + ROOK)
         end
+    end
+
+    bb[from] = piece
+    lstAdd(pos, from, color * 8 + moving)
+    if captured then
+        bb[capSq] = captured
+        lstAdd(pos, capSq, pcolor(captured) * 8 + ptype(captured))
     end
 
     pos.kings[1] = undo[10]
@@ -341,43 +507,53 @@ local function unmakeMove(pos, m, undo)
     pos.side = color
     if color == B then pos.full = pos.full - 1 end
     pos.hash = undo[9]
+    pos.mw, pos.ew = undo[12], undo[13]
+    pos.mb, pos.eb = undo[14], undo[15]
+    pos.ph = undo[16]
+    undoTop = undoTop - 1
 end
 
-local function genPseudo(pos, capturesOnly)
-    local out = {}
+local PAWN_DIRS = { -1, 1 }
+local SLIDER_TYPES = { BISHOP, ROOK, QUEEN }
+
+local function genPseudo(pos, capturesOnly, out)
+    out = out or {}
     local bb, side = pos.b, pos.side
+    local lists = pos.lst
+    local base = side * 8
     local n = 0
 
-    for sq = 0, 63 do
-        local p = bb[sq]
-        if p and pcolor(p) == side then
-            local t = ptype(p)
-            if t == PAWN then
-                local dir = (side == W) and 8 or -8
-                local startRank = (side == W) and 1 or 6
-                local promoRank = (side == W) and 6 or 1
-                local f = fileOf(sq)
-                local one = sq + dir
-                if not bb[one] and f >= 0 and f < 8 then
-                    if rankOf(sq) == promoRank then
-                        n = n + 1; out[n] = enc(sq, one, QUEEN)
-                        n = n + 1; out[n] = enc(sq, one, ROOK)
-                        n = n + 1; out[n] = enc(sq, one, BISHOP)
-                        n = n + 1; out[n] = enc(sq, one, KNIGHT)
-                    elseif not capturesOnly then
-                        n = n + 1; out[n] = enc(sq, one)
-                        if rankOf(sq) == startRank and not bb[one + dir] then
-                            n = n + 1; out[n] = enc(sq, one + dir, 0, 1)
-                        end
+    local pl = lists[base + PAWN]
+    if pl and pl.n > 0 then
+        local dir = (side == W) and 8 or -8
+        local startRank = (side == W) and 1 or 6
+        local promoRank = (side == W) and 6 or 1
+        for i = 1, pl.n do
+            local sq = pl.s[i]
+            local f = sq % 8
+            local one = sq + dir
+            if not bb[one] then
+                if sq // 8 == promoRank then
+                    n = n + 1; out[n] = enc(sq, one, QUEEN)
+                    n = n + 1; out[n] = enc(sq, one, ROOK)
+                    n = n + 1; out[n] = enc(sq, one, BISHOP)
+                    n = n + 1; out[n] = enc(sq, one, KNIGHT)
+                elseif not capturesOnly then
+                    n = n + 1; out[n] = enc(sq, one)
+                    if sq // 8 == startRank and not bb[one + dir] then
+                        n = n + 1; out[n] = enc(sq, one + dir, 0, 1)
                     end
                 end
-                for _, df in ipairs({ -1, 1 }) do
-                    local nf = f + df
-                    if nf >= 0 and nf < 8 then
-                        local tgt = sq + dir + df
-                        local tp = bb[tgt]
-                        if tp and pcolor(tp) ~= side then
-                            if rankOf(sq) == promoRank then
+            end
+            for dfi = 1, 2 do
+                local df = PAWN_DIRS[dfi]
+                local nf = f + df
+                if nf >= 0 and nf < 8 then
+                    local tgt = one + df
+                    local tp = bb[tgt]
+                    if tp then
+                        if pcolor(tp) ~= side then
+                            if sq // 8 == promoRank then
                                 n = n + 1; out[n] = enc(sq, tgt, QUEEN)
                                 n = n + 1; out[n] = enc(sq, tgt, ROOK)
                                 n = n + 1; out[n] = enc(sq, tgt, BISHOP)
@@ -385,41 +561,65 @@ local function genPseudo(pos, capturesOnly)
                             else
                                 n = n + 1; out[n] = enc(sq, tgt)
                             end
-                        elseif tgt == pos.ep and tgt >= 0 then
-                            n = n + 1; out[n] = enc(sq, tgt, 0, 2)
                         end
+                    elseif tgt == pos.ep and tgt >= 0 then
+                        n = n + 1; out[n] = enc(sq, tgt, 0, 2)
                     end
                 end
-            elseif t == KNIGHT or t == KING then
-                local tbl = (t == KNIGHT) and KNIGHT_T[sq] or KING_T[sq]
-                for i = 1, #tbl do
-                    local tgt = tbl[i]
-                    local tp = bb[tgt]
-                    if tp then
-                        if pcolor(tp) ~= side then n = n + 1; out[n] = enc(sq, tgt) end
-                    elseif not capturesOnly then
-                        n = n + 1; out[n] = enc(sq, tgt)
-                    end
+            end
+        end
+    end
+
+    local kl = lists[base + KNIGHT]
+    if kl and kl.n > 0 then
+        for i = 1, kl.n do
+            local sq = kl.s[i]
+            local tbl = KNIGHT_T[sq]
+            for j = 1, #tbl do
+                local tgt = tbl[j]
+                local tp = bb[tgt]
+                if tp then
+                    if pcolor(tp) ~= side then n = n + 1; out[n] = enc(sq, tgt) end
+                elseif not capturesOnly then
+                    n = n + 1; out[n] = enc(sq, tgt)
                 end
-            else
-                local dirs = (t == ROOK) and ROOK_D or BISHOP_D
-                local f0, r0 = fileOf(sq), rankOf(sq)
-                local dirCount = (t == QUEEN) and 2 or 1
-                for di = 1, dirCount do
-                    local set = (di == 1) and dirs or ROOK_D
-                    if t == QUEEN and di == 1 then set = BISHOP_D end
-                    for _, d in ipairs(set) do
-                        local f, r = f0 + d[1], r0 + d[2]
-                        while f >= 0 and f < 8 and r >= 0 and r < 8 do
-                            local tgt = r * 8 + f
-                            local tp = bb[tgt]
-                            if tp then
-                                if pcolor(tp) ~= side then n = n + 1; out[n] = enc(sq, tgt) end
-                                break
-                            elseif not capturesOnly then
-                                n = n + 1; out[n] = enc(sq, tgt)
-                            end
-                            f, r = f + d[1], r + d[2]
+            end
+        end
+    end
+
+    local gl = lists[base + KING]
+    if gl and gl.n > 0 then
+        local sq = gl.s[1]
+        local tbl = KING_T[sq]
+        for j = 1, #tbl do
+            local tgt = tbl[j]
+            local tp = bb[tgt]
+            if tp then
+                if pcolor(tp) ~= side then n = n + 1; out[n] = enc(sq, tgt) end
+            elseif not capturesOnly then
+                n = n + 1; out[n] = enc(sq, tgt)
+            end
+        end
+    end
+
+    for ti = 1, 3 do
+        local t = SLIDER_TYPES[ti]
+        local l = lists[base + t]
+        if l and l.n > 0 then
+            local rays = SLIDE[t]
+            for i = 1, l.n do
+                local sq = l.s[i]
+                local rs = rays[sq]
+                for ri = 1, #rs do
+                    local ray = rs[ri]
+                    for j = 1, #ray do
+                        local tgt = ray[j]
+                        local tp = bb[tgt]
+                        if tp then
+                            if pcolor(tp) ~= side then n = n + 1; out[n] = enc(sq, tgt) end
+                            break
+                        elseif not capturesOnly then
+                            n = n + 1; out[n] = enc(sq, tgt)
                         end
                     end
                 end
@@ -460,19 +660,145 @@ local function genPseudo(pos, capturesOnly)
     return out
 end
 
-local function genLegal(pos)
-    local moves = genPseudo(pos, false)
-    local legal = {}
-    local side = pos.side
-    local enemy = (side == W) and B or W
-    for i = 1, #moves do
-        local m = moves[i]
-        local undo = makeMove(pos, m)
-        local ok = not isAttacked(pos, pos.kings[side + 1], enemy)
-        unmakeMove(pos, m, undo)
-        if ok then legal[#legal + 1] = m end
+--==================================================================
+-- Static exchange evaluation
+--==================================================================
+-- Least valuable attacker of a square, skipping pieces already spent in the
+-- exchange. Marks are stamped with a counter so nothing has to be cleared
+-- between calls.
+local SEE = { mark = 0, used = {}, val = {} }
+
+local function seeAttacker(pos, sq, by)
+    local bb = pos.b
+    local used, mark = SEE.used, SEE.mark
+    local f0, r0 = sq % 8, sq // 8
+    local bestS, bestT = -1, 9
+    local s
+
+    if by == W then
+        if r0 > 0 then
+            if f0 > 0 then
+                s = sq - 9
+                if bb[s] == pc(W, PAWN) and used[s] ~= mark then bestS, bestT = s, 1 end
+            end
+            if f0 < 7 then
+                s = sq - 7
+                if bb[s] == pc(W, PAWN) and used[s] ~= mark then bestS, bestT = s, 1 end
+            end
+        end
+    else
+        if r0 < 7 then
+            if f0 > 0 then
+                s = sq + 7
+                if bb[s] == pc(B, PAWN) and used[s] ~= mark then bestS, bestT = s, 1 end
+            end
+            if f0 < 7 then
+                s = sq + 9
+                if bb[s] == pc(B, PAWN) and used[s] ~= mark then bestS, bestT = s, 1 end
+            end
+        end
     end
-    return legal
+    if bestT == 1 then return bestS, 1 end
+
+    local kn = KNIGHT_T[sq]
+    for i = 1, #kn do
+        s = kn[i]
+        if bb[s] == pc(by, KNIGHT) and used[s] ~= mark then bestS, bestT = s, 2 end
+    end
+    if bestT == 2 then return bestS, 2 end
+
+    local diag = SLIDE[BISHOP][sq]
+    for ri = 1, 4 do
+        local ray = diag[ri]
+        for i = 1, #ray do
+            local t2 = ray[i]
+            local p = bb[t2]
+            if p then
+                if pcolor(p) == by and used[t2] ~= mark then
+                    local t = ptype(p)
+                    if t == BISHOP then
+                        if bestT > 3 then bestS, bestT = t2, 3 end
+                    elseif t == QUEEN then
+                        if bestT > 5 then bestS, bestT = t2, 5 end
+                    end
+                end
+                break
+            end
+        end
+    end
+    if bestT == 3 then return bestS, 3 end
+
+    local orth = SLIDE[ROOK][sq]
+    for ri = 1, 4 do
+        local ray = orth[ri]
+        for i = 1, #ray do
+            local t2 = ray[i]
+            local p = bb[t2]
+            if p then
+                if pcolor(p) == by and used[t2] ~= mark then
+                    local t = ptype(p)
+                    if t == ROOK then
+                        if bestT > 4 then bestS, bestT = t2, 4 end
+                    elseif t == QUEEN then
+                        if bestT > 5 then bestS, bestT = t2, 5 end
+                    end
+                end
+                break
+            end
+        end
+    end
+    if bestT == 4 then return bestS, 4 end
+
+    local kg = KING_T[sq]
+    for i = 1, #kg do
+        s = kg[i]
+        if bb[s] == pc(by, KING) and used[s] ~= mark then bestS, bestT = s, 6 end
+    end
+    return bestS, bestT
+end
+
+-- Value of every piece that joins the exchange, in capture order. The result
+-- is then folded back to front, because each side may simply decline its
+-- recapture, which is what stops a "losing" exchange from snowballing.
+local function seeValue(pos, m)
+    local from, to = mFrom(m), mTo(m)
+    local attacker = pos.b[from]
+    if not attacker then return 0 end
+    local victim = pos.b[to]
+    local flag = mFlag(m)
+    local used, val = SEE.used, SEE.val
+
+    local first = 0
+    if flag == 2 then
+        first = VAL[PAWN]
+    elseif victim then
+        first = VAL[ptype(victim)]
+    end
+    local promo = mPromo(m)
+    if promo ~= 0 then first = first + VAL[promo] - VAL[PAWN] end
+
+    local mark = SEE.mark + 1
+    SEE.mark = mark
+    used[from] = mark
+    val[0] = VAL[ptype(attacker)]
+
+    local k = 0
+    local side = 1 - pcolor(attacker)
+    while k < 13 do
+        local aS = seeAttacker(pos, to, side)
+        if aS < 0 then break end
+        used[aS] = mark
+        k = k + 1
+        val[k] = VAL[ptype(pos.b[aS])]
+        side = 1 - side
+    end
+
+    local s = 0
+    for i = k + 1, 1, -1 do
+        local v = (i == 1) and first or val[i - 2]
+        s = v - (s > 0 and s or 0)
+    end
+    return s
 end
 
 local function inCheck(pos)
@@ -480,13 +806,32 @@ local function inCheck(pos)
     return isAttacked(pos, pos.kings[side + 1], (side == W) and B or W)
 end
 
+local function genLegal(pos)
+    local moves = genPseudo(pos, false)
+    local legal = {}
+    local side = pos.side
+    local enemy = (side == W) and B or W
+    local mustTest = inCheck(pos)
+    for i = 1, #moves do
+        local m = moves[i]
+        local from = mFrom(m)
+        local piece = pos.b[from]
+        local test = mustTest or ptype(piece) == KING or mFlag(m) == 2
+            or ALIGNED[from][pos.kings[side + 1]]
+        local undo = makeMove(pos, m)
+        local ok = true
+        if test then ok = not isAttacked(pos, pos.kings[side + 1], enemy) end
+        unmakeMove(pos, m, undo)
+        if ok then legal[#legal + 1] = m end
+    end
+    return legal
+end
+
 local function hasNonPawn(pos, side)
-    for sq = 0, 63 do
-        local p = pos.b[sq]
-        if p and pcolor(p) == side then
-            local t = ptype(p)
-            if t ~= PAWN and t ~= KING then return true end
-        end
+    local base = side * 8
+    for t = KNIGHT, QUEEN do
+        local l = pos.lst[base + t]
+        if l and l.n > 0 then return true end
     end
     return false
 end
@@ -494,219 +839,442 @@ end
 --==================================================================
 -- 2. EVAL
 --==================================================================
-local PST_PAWN = {
-     0,  0,  0,  0,  0,  0,  0,  0,
-     5, 10, 10,-20,-20, 10, 10,  5,
-     5, -5,-10,  0,  0,-10, -5,  5,
-     0,  0,  0, 20, 20,  0,  0,  0,
-     5,  5, 10, 25, 25, 10,  5,  5,
-    10, 10, 20, 30, 30, 20, 10, 10,
-    50, 50, 50, 50, 50, 50, 50, 50,
-     0,  0,  0,  0,  0,  0,  0,  0,
+-- PeSTO tapered piece-square tables. Index 0 is a8 and 63 is h1, so
+-- white looks up mirror(sq) and black looks up sq directly. Every term
+-- is kept once in a middlegame and once in an endgame bucket and the
+-- two are blended by remaining material.
+local MG_VAL = { 82, 337, 365, 477, 1025, 0 }
+local EG_VAL = { 94, 281, 297, 512, 936, 0 }
+
+local PST_MG = {}
+local PST_EG = {}
+
+PST_MG[PAWN] = {
+      0,   0,   0,   0,   0,   0,   0,   0,
+     98, 134,  61,  95,  68, 126,  34, -11,
+     -6,   7,  26,  31,  65,  56,  25, -20,
+    -14,  13,   6,  21,  23,  12,  17, -23,
+    -27,  -2,  -5,  12,  17,   6,  10, -25,
+    -26,  -4,  -4, -10,   3,   3,  33, -12,
+    -35,  -1, -20, -23, -15,  24,  38, -22,
+      0,   0,   0,   0,   0,   0,   0,   0,
 }
-local PST_KNIGHT = {
-    -50,-40,-30,-30,-30,-30,-40,-50,
-    -40,-20,  0,  5,  5,  0,-20,-40,
-    -30,  5, 10, 15, 15, 10,  5,-30,
-    -30,  0, 15, 20, 20, 15,  0,-30,
-    -30,  5, 15, 20, 20, 15,  5,-30,
-    -30,  0, 10, 15, 15, 10,  0,-30,
-    -40,-20,  0,  0,  0,  0,-20,-40,
-    -50,-40,-30,-30,-30,-30,-40,-50,
+PST_EG[PAWN] = {
+      0,   0,   0,   0,   0,   0,   0,   0,
+    178, 173, 158, 134, 147, 132, 165, 187,
+     94, 100,  85,  67,  56,  53,  82,  84,
+     32,  24,  13,   5,  -2,   4,  17,  17,
+     13,   9,  -3,  -7,  -7,  -8,   3,  -1,
+      4,   7,  -6,   1,   0,  -5,  -1,  -8,
+     13,   8,   8,  10,  13,   0,   2,  -7,
+      0,   0,   0,   0,   0,   0,   0,   0,
 }
-local PST_BISHOP = {
-    -20,-10,-10,-10,-10,-10,-10,-20,
-    -10,  5,  0,  0,  0,  0,  5,-10,
-    -10, 10, 10, 10, 10, 10, 10,-10,
-    -10,  0, 10, 10, 10, 10,  0,-10,
-    -10,  5,  5, 10, 10,  5,  5,-10,
-    -10,  0,  5, 10, 10,  5,  0,-10,
-    -10,  0,  0,  0,  0,  0,  0,-10,
-    -20,-10,-10,-10,-10,-10,-10,-20,
+PST_MG[KNIGHT] = {
+    -167, -89, -34, -49,  61, -97, -15, -107,
+     -73, -41,  72,  36,  23,  62,   7,  -17,
+     -47,  60,  37,  65,  84, 129,  73,   44,
+      -9,  17,  19,  53,  37,  69,  18,   22,
+     -13,   4,  16,  13,  28,  19,  21,   -8,
+     -23,  -9,  12,  10,  19,  17,  25,  -16,
+     -29, -53, -12,  -3,  -1,  18, -14,  -19,
+    -105, -21, -58, -33, -17, -28, -19,  -23,
 }
-local PST_ROOK = {
-     0,  0,  0,  5,  5,  0,  0,  0,
-    -5,  0,  0,  0,  0,  0,  0, -5,
-    -5,  0,  0,  0,  0,  0,  0, -5,
-    -5,  0,  0,  0,  0,  0,  0, -5,
-    -5,  0,  0,  0,  0,  0,  0, -5,
-    -5,  0,  0,  0,  0,  0,  0, -5,
-     5, 10, 10, 10, 10, 10, 10,  5,
-     0,  0,  0,  0,  0,  0,  0,  0,
+PST_EG[KNIGHT] = {
+    -58, -38, -13, -28, -31, -27, -63, -99,
+    -25,  -8, -25,  -2,  -9, -25, -24, -52,
+    -24, -20,  10,   9,  -1,  -9, -19, -41,
+    -17,   3,  22,  22,  22,  11,   8, -18,
+    -18,  -6,  16,  25,  16,  17,   4, -18,
+    -23,  -3,  -1,  15,  10,  -3, -20, -22,
+    -42, -20, -10,  -5,  -2, -20, -23, -44,
+    -29, -51, -23, -15, -22, -18, -50, -64,
 }
-local PST_QUEEN = {
-    -20,-10,-10, -5, -5,-10,-10,-20,
-    -10,  0,  5,  0,  0,  0,  0,-10,
-    -10,  5,  5,  5,  5,  5,  0,-10,
-      0,  0,  5,  5,  5,  5,  0, -5,
-     -5,  0,  5,  5,  5,  5,  0, -5,
-    -10,  0,  5,  5,  5,  5,  0,-10,
-    -10,  0,  0,  0,  0,  0,  0,-10,
-    -20,-10,-10, -5, -5,-10,-10,-20,
+PST_MG[BISHOP] = {
+    -29,   4, -82, -37, -25, -42,   7,  -8,
+    -26,  16, -18, -13,  30,  59,  18, -47,
+    -16,  37,  43,  40,  35,  50,  37,  -2,
+     -4,   5,  19,  50,  37,  37,   7,  -2,
+     -6,  13,  13,  26,  34,  12,  10,   4,
+      0,  15,  15,  15,  14,  27,  18,  10,
+      4,  15,  16,   0,   7,  21,  33,   1,
+    -33,  -3, -14, -21, -13, -12, -39, -21,
 }
-local PST_KING_MID = {
-     20, 30, 10,  0,  0, 10, 30, 20,
-     20, 20,  0,  0,  0,  0, 20, 20,
-    -10,-20,-20,-20,-20,-20,-20,-10,
-    -20,-30,-30,-40,-40,-30,-30,-20,
-    -30,-40,-40,-50,-50,-40,-40,-30,
-    -30,-40,-40,-50,-50,-40,-40,-30,
-    -30,-40,-40,-50,-50,-40,-40,-30,
-    -30,-40,-40,-50,-50,-40,-40,-30,
+PST_EG[BISHOP] = {
+    -14, -21, -11,  -8,  -7,  -9, -17, -24,
+     -8,  -4,   7, -12,  -3, -13,  -4, -14,
+      2,  -8,   0,  -1,  -2,   6,   0,   4,
+     -3,   9,  12,   9,  14,  10,   3,   2,
+     -6,   3,  13,  19,   7,  10,  -3,  -9,
+    -12,  -3,   8,  10,  13,   3,  -7, -15,
+    -14, -18,  -7,  -1,   4,  -9, -15, -27,
+    -23,  -9, -23,  -5,  -9, -16,  -5, -17,
 }
-local PST_KING_END = {
-    -50,-40,-30,-20,-20,-30,-40,-50,
-    -30,-20,-10,  0,  0,-10,-20,-30,
-    -30,-10, 20, 30, 30, 20,-10,-30,
-    -30,-10, 30, 40, 40, 30,-10,-30,
-    -30,-10, 30, 40, 40, 30,-10,-30,
-    -30,-10, 20, 30, 30, 20,-10,-30,
-    -30,-30,  0,  0,  0,  0,-30,-30,
-    -50,-30,-30,-30,-30,-30,-30,-50,
+PST_MG[ROOK] = {
+     32,  42,  32,  51,  63,   9,  31,  43,
+     27,  32,  58,  62,  80,  67,  26,  44,
+     -5,  19,  26,  36,  17,  45,  61,  16,
+    -24, -11,   7,  26,  24,  35,  -8, -20,
+    -36, -26, -12,  -1,   9,  -7,   6, -23,
+    -45, -25, -16, -17,   3,   0,  -5, -33,
+    -44, -16, -20,  -9,  -1,  11,  -6, -71,
+    -19, -13,   1,  17,  16,   7, -37, -26,
+}
+PST_EG[ROOK] = {
+     13,  10,  18,  15,  12,  12,   8,   5,
+     11,  13,  13,  11,  -3,   3,   8,   3,
+      7,   7,   7,   5,   4,  -3,  -5,  -3,
+      4,   3,  13,   1,   2,   1,  -1,   2,
+      3,   5,   8,   4,  -5,  -6,  -8, -11,
+     -4,   0,  -5,  -1,  -7, -12,  -8, -16,
+     -6,  -6,   0,   2,  -9,  -9, -11,  -3,
+     -9,   2,   3,  -1,  -5, -13,   4, -20,
+}
+PST_MG[QUEEN] = {
+    -28,   0,  29,  12,  59,  44,  43,  45,
+    -24, -39,  -5,   1, -16,  57,  28,  54,
+    -13, -17,   7,   8,  29,  56,  47,  57,
+    -27, -27, -16, -16,  -1,  17,  -2,   1,
+     -9, -26,  -9, -10,  -2,  -4,   3,  -3,
+    -14,   2, -11,  -2,  -5,   2,  14,   5,
+    -35,  -8,  11,   2,   8,  15,  -3,   1,
+     -1, -18,  -9,  10, -15, -25, -31, -50,
+}
+PST_EG[QUEEN] = {
+     -9,  22,  22,  27,  27,  19,  10,  20,
+    -17,  20,  32,  41,  58,  25,  30,   0,
+    -20,   6,   9,  49,  47,  35,  19,   9,
+      3,  22,  24,  45,  57,  40,  57,  36,
+    -18,  28,  19,  47,  31,  34,  39,  23,
+    -16, -27,  15,   6,   9,  17,  10,   5,
+    -22, -23, -30, -16, -16, -23, -36, -32,
+    -33, -28, -22, -43,  -5, -32, -20, -41,
+}
+PST_MG[KING] = {
+    -65,  23,  16, -15, -56, -34,   2,  13,
+     29,  -1, -20,  -7,  -8,  -4, -38, -29,
+     -9,  24,   2, -16, -20,   6,  22, -22,
+    -17, -20, -12, -27, -30, -25, -14, -36,
+    -49,  -1, -27, -39, -46, -44, -33, -51,
+    -14, -14, -22, -46, -44, -30, -15, -27,
+      1,   7,  -8, -64, -43, -16,   9,   8,
+    -15,  36,  12, -54,   8, -28,  24,  14,
+}
+PST_EG[KING] = {
+    -74, -35, -18, -18, -11,  15,   4, -17,
+    -12,  17,  14,  17,  17,  38,  23,  11,
+     10,  17,  23,  15,  20,  45,  44,  13,
+     -8,  22,  24,  27,  26,  33,  26,   3,
+    -18,  -4,  21,  24,  27,  23,   9, -11,
+    -19,  -3,  11,  21,  23,  16,   7,  -9,
+    -27, -11,   4,  13,  14,   4,  -5, -17,
+    -53, -34, -21, -11, -28, -14, -24, -43,
 }
 
-local PST = {
-    [PAWN] = PST_PAWN, [KNIGHT] = PST_KNIGHT, [BISHOP] = PST_BISHOP,
-    [ROOK] = PST_ROOK, [QUEEN] = PST_QUEEN,
-}
+local PASSED_MG = { 4, 9, 18, 31, 56, 95, 150 }
+local PASSED_EG = { 8, 18, 32, 58, 98, 158, 230 }
+
+-- Material + piece-square folded into one lookup per square, mirrored once at
+-- load time. makeMove adds/subtracts these instead of rebuilding the whole
+-- evaluation every node, which is most of the speed the search gains here.
+for t = 1, 6 do
+    PSTW_MG[t], PSTW_EG[t], PSTB_MG[t], PSTB_EG[t] = {}, {}, {}, {}
+    for sq = 0, 63 do
+        local w = mirror(sq) + 1
+        PSTW_MG[t][sq + 1] = MG_VAL[t] + PST_MG[t][w]
+        PSTW_EG[t][sq + 1] = EG_VAL[t] + PST_EG[t][w]
+        PSTB_MG[t][sq + 1] = MG_VAL[t] + PST_MG[t][sq + 1]
+        PSTB_EG[t][sq + 1] = EG_VAL[t] + PST_EG[t][sq + 1]
+    end
+end
+
+-- Pawn file maps are rebuilt from the pawn list on every evaluation. Eight
+-- entries per side is cheaper than carrying another incremental structure
+-- through every make/unmake, and it keeps the passed-pawn test honest.
+local ev_wCount, ev_wMin, ev_wMax = {}, {}, {}
+local ev_bCount, ev_bMin, ev_bMax = {}, {}, {}
+
+local function pawnMap(pos, c)
+    local cnt = (c == W) and ev_wCount or ev_bCount
+    local lo  = (c == W) and ev_wMin or ev_bMin
+    local hi  = (c == W) and ev_wMax or ev_bMax
+    for f = 1, 8 do
+        cnt[f], lo[f], hi[f] = 0, 9, -1
+    end
+    local pl = pos.lst[c * 8 + PAWN]
+    if pl then
+        for i = 1, pl.n do
+            local sq = pl.s[i]
+            local f = sq % 8 + 1
+            local r = sq // 8
+            cnt[f] = cnt[f] + 1
+            if r < lo[f] then lo[f] = r end
+            if r > hi[f] then hi[f] = r end
+        end
+    end
+end
 
 local function evalSide(pos, c)
-    local bb = pos.b
-    local sign = (c == W) and 1 or -1
-    local score = 0
-    local nonPawn = 0
-    local bishops = 0
-    local files, front, pawnSquares = {}, {}, {}
-    for i = 0, 7 do files[i] = 0; front[i] = -1 end
+    local isWhite = (c == W)
+    local sign = isWhite and 1 or -1
+    local lists = pos.lst
+    local base = c * 8
 
-    for sq = 0, 63 do
-        local p = bb[sq]
-        if p and pcolor(p) == c then
-            local t = ptype(p)
-            if t ~= PAWN and t ~= KING then nonPawn = nonPawn + VAL[t] end
-            if t == BISHOP then bishops = bishops + 1 end
-            if t == PAWN then
-                local f = fileOf(sq)
-                files[f] = files[f] + 1
-                local r = rankOf(sq)
-                local adv = (c == W) and r or (7 - r)
-                if adv > front[f] then front[f] = adv end
-                pawnSquares[#pawnSquares + 1] = sq
-            end
-            score = score + VAL[t]
-            if t ~= KING then
-                local idx = (c == W) and sq or mirror(sq)
-                score = score + PST[t][idx + 1]
-            end
+    -- material + piece-square arrived pre-summed from makeMove
+    local mg = isWhite and pos.mw or pos.mb
+    local eg = isWhite and pos.ew or pos.eb
+
+    local fileCount = isWhite and ev_wCount or ev_bCount
+    local enemyCount = isWhite and ev_bCount or ev_wCount
+    local enemyMin = isWhite and ev_bMin or ev_wMin
+    local enemyMax = isWhite and ev_bMax or ev_wMax
+
+    local pawns = lists[base + PAWN]
+    local pawnN = pawns and pawns.n or 0
+
+    for f = 1, 8 do
+        local n = fileCount[f]
+        if n > 1 then
+            mg = mg - 12 * (n - 1)
+            eg = eg - 20 * (n - 1)
         end
-    end
-
-    if bishops >= 2 then score = score + 32 end
-
-    for f = 0, 7 do
-        local n = files[f]
-        if n > 1 then score = score - 12 * (n - 1) end
         if n > 0 then
-            local left = (f > 0) and files[f - 1] or 0
-            local right = (f < 7) and files[f + 1] or 0
-            if left == 0 and right == 0 then score = score - 14 end
+            local left = (f > 1) and fileCount[f - 1] or 0
+            local right = (f < 8) and fileCount[f + 1] or 0
+            if left == 0 and right == 0 then
+                mg = mg - 16
+                eg = eg - 10
+            end
         end
     end
 
-    for i = 1, #pawnSquares do
-        local sq = pawnSquares[i]
-        local f = fileOf(sq)
-        local r = rankOf(sq)
+    for i = 1, pawnN do
+        local sq = pawns.s[i]
+        local f = sq % 8
+        local r = sq // 8
         local passed = true
-        for ff = math.max(0, f - 1), math.min(7, f + 1) do
-            if files[ff] > 0 then
-                local oppAdv = (c == W) and front[ff] or front[ff]
-                local fr = front[ff]
-                if c == W then
-                    if fr >= (rankOf(sq)) then passed = false; break end
-                else
-                    if fr <= (7 - rankOf(sq)) then passed = false; break end
-                end
+        local lo = (f > 0) and f or 1
+        local hi = (f < 7) and (f + 2) or 8
+        if isWhite then
+            for ff = lo, hi do
+                if enemyMax[ff] > r then passed = false; break end
+            end
+        else
+            for ff = lo, hi do
+                if enemyMin[ff] < r then passed = false; break end
             end
         end
         if passed then
-            local adv = (c == W) and r or (7 - r)
-            score = score + 8 + adv * adv * 3
+            local rel = isWhite and r or (7 - r)
+            if rel > 6 then rel = 6 end
+            mg = mg + PASSED_MG[rel + 1]
+            eg = eg + PASSED_EG[rel + 1]
+            -- a passer is only worth a piece of its weight when a king can
+            -- walk to it, so pay the escort in the endgame and charge for a
+            -- distant one
+            local kk = pos.kings[c + 1]
+            local dk = kk % 8 - f
+            if dk < 0 then dk = -dk end
+            local dr = kk // 8 - r
+            if dr < 0 then dr = -dr end
+            local kd = dk > dr and dk or dr
+            local reach = 5 - kd
+            if reach < 0 then reach = 0 end
+            eg = eg + reach * 7
         end
     end
 
-    return score, nonPawn
-end
+    local bl = lists[base + BISHOP]
+    if bl and bl.n >= 2 then
+        mg = mg + 28
+        eg = eg + 48
+    end
 
-local function evaluate(pos)
-    local sw, nw = evalSide(pos, W)
-    local sb, nb = evalSide(pos, B)
-    local score = sw - sb
-    local endgame = (nw + nb) < 1400
-
-    local tbl = endgame and PST_KING_END or PST_KING_MID
-    local wK, bK = pos.kings[1], pos.kings[2]
-    score = score + tbl[wK + 1] - tbl[mirror(bK) + 1]
-
-    -- rooks on open / semi-open files
-    for sq = 0, 63 do
-        local p = pos.b[sq]
-        if p and ptype(p) == ROOK then
-            local c = pcolor(p)
-            local f = fileOf(sq)
-            local own, opp = 0, 0
-            for r = 0, 7 do
-                local a = pos.b[r * 8 + f]
-                if a and ptype(a) == PAWN then
-                    if pcolor(a) == c then own = own + 1 else opp = opp + 1 end
-                end
+    local rl = lists[base + ROOK]
+    if rl then
+        for i = 1, rl.n do
+            local rsq = rl.s[i]
+            local f = rsq % 8 + 1
+            local own = fileCount[f]
+            local opp = enemyCount[f]
+            if own == 0 and opp == 0 then
+                mg = mg + 26
+                eg = eg + 12
+            elseif own == 0 then
+                mg = mg + 13
+                eg = eg + 6
             end
-            local bonus = 0
-            if own == 0 and opp == 0 then bonus = 18
-            elseif own == 0 then bonus = 9 end
-            score = score + ((c == W) and bonus or -bonus)
+            -- rook on the seventh rank
+            local rk = rsq // 8
+            if (isWhite and rk == 6) or ((not isWhite) and rk == 1) then
+                mg = mg + 22
+                eg = eg + 14
+            end
         end
     end
 
-    -- pawn shield in the middlegame
-    if not endgame then
-        for c = 0, 1 do
-            local k = pos.kings[c + 1]
-            local f, r = fileOf(k), rankOf(k)
-            local dir = (c == W) and 1 or -1
-            local shield = 0
-            for df = -1, 1 do
-                local ff = f + df
-                if ff >= 0 and ff < 8 then
-                    local sq = (r + dir) * 8 + ff
-                    if sq >= 0 and sq < 64 and pos.b[sq] == pc(c, PAWN) then
-                        shield = shield + 10
+    local k = pos.kings[c + 1]
+    local kf = k % 8 + 1
+    local kr = k // 8
+    local shield = 0
+    for df = -1, 1 do
+        local ff = kf + df
+        if ff >= 1 and ff <= 8 then
+            if fileCount[ff] > 0 then shield = shield + 11 end
+        end
+    end
+    if fileCount[kf] == 0 then shield = shield - 20 end
+    mg = mg + shield
+
+    -- enemy heavy pieces near the king: only meaningful while queens and
+    -- rooks are actually on the board
+    local sph = 0
+    for t = KNIGHT, QUEEN do
+        local l = lists[base + t]
+        if l and l.n > 0 then sph = sph + l.n * PHASE_ADD[t] end
+    end
+    if sph >= 6 then
+        local danger = 0
+        local ebase = (1 - c) * 8
+        for t = KNIGHT, QUEEN do
+            local l = lists[ebase + t]
+            if l then
+                for i = 1, l.n do
+                    local sq = l.s[i]
+                    local df = sq % 8 - (kf - 1)
+                    local dr = sq // 8 - kr
+                    if df < 0 then df = -df end
+                    if dr < 0 then dr = -dr end
+                    if df <= 2 and dr <= 2 then
+                        if t == QUEEN then danger = danger + 7
+                        elseif t == ROOK then danger = danger + 5
+                        else danger = danger + 3 end
+                    elseif df <= 3 and dr <= 3 then
+                        danger = danger + 1
                     end
                 end
             end
-            score = score + ((c == W) and shield or -shield)
         end
+        mg = mg - danger * 4
     end
 
-    score = score + ((pos.side == W) and 12 or -12)
+    return mg * sign, eg * sign
+end
+
+local function evaluate(pos)
+    pawnMap(pos, W)
+    pawnMap(pos, B)
+
+    local wmg, weg = evalSide(pos, W)
+    local bmg, beg = evalSide(pos, B)
+
+    local phase = pos.ph
+    if phase > PHASE_MAX then phase = PHASE_MAX end
+    local mgw = phase / PHASE_MAX
+
+    local score = (wmg + bmg) * mgw + (weg + beg) * (1 - mgw)
+    score = score + 10
+
     return (pos.side == W) and score or -score
+end
+
+function E.evalFen(fen)
+    local ok, val = pcall(function() return evaluate(parseFen(fen)) end)
+    if ok then return val end
+    return 0
+end
+
+-- Move generation / make-unmake self test. Kept in the build because it is the
+-- cheapest way to prove a core change did not break the board.
+function E.perft(fen, depth)
+    local pos = parseFen(fen)
+    undoTop = 0
+    local function rec(d)
+        local moves = genLegal(pos)
+        if d == 1 then return #moves end
+        local total = 0
+        for i = 1, #moves do
+            local u = makeMove(pos, moves[i])
+            total = total + rec(d - 1)
+            unmakeMove(pos, moves[i], u)
+        end
+        return total
+    end
+    if depth <= 0 then return 1 end
+    return rec(depth)
+end
+
+-- FEN out, so a caller (game binding, tests) can step the board without
+-- reimplementing piece placement.
+function E.fen(pos)
+    local rows = {}
+    for rank = 7, 0, -1 do
+        local s = {}
+        local empty = 0
+        for file = 0, 7 do
+            local p = pos.b[rank * 8 + file]
+            if p then
+                if empty > 0 then s[#s + 1] = tostring(empty); empty = 0 end
+                local ch = FENX.charByType[ptype(p)]
+                s[#s + 1] = (pcolor(p) == W) and ch:upper() or ch
+            else
+                empty = empty + 1
+            end
+        end
+        if empty > 0 then s[#s + 1] = tostring(empty) end
+        rows[#rows + 1] = table.concat(s)
+    end
+    local cast = ""
+    if band(pos.castle, CASTLE_WK) ~= 0 then cast = cast .. "K" end
+    if band(pos.castle, CASTLE_WQ) ~= 0 then cast = cast .. "Q" end
+    if band(pos.castle, CASTLE_BK) ~= 0 then cast = cast .. "k" end
+    if band(pos.castle, CASTLE_BQ) ~= 0 then cast = cast .. "q" end
+    if cast == "" then cast = "-" end
+    local ep = "-"
+    if pos.ep >= 0 then ep = string.char(97 + pos.ep % 8) .. tostring(pos.ep // 8 + 1) end
+    return table.concat(rows, "/") .. " " .. ((pos.side == W) and "w" or "b")
+        .. " " .. cast .. " " .. ep .. " " .. tostring(pos.half) .. " " .. tostring(pos.full)
+end
+
+-- Apply a UCI string to a FEN. Returns the new FEN, or nil when the move is
+-- not legal in that position.
+function E.apply(fen, uci)
+    local pos = parseFen(fen)
+    local from = FENX.sq[string.sub(uci, 1, 2)]
+    local to = FENX.sq[string.sub(uci, 3, 4)]
+    local promoCh = string.sub(uci, 5, 5)
+    if not from or not to then return nil end
+    local promo = FENX.promo[promoCh] or 0
+    local moves = genLegal(pos)
+    for i = 1, #moves do
+        local m = moves[i]
+        if mFrom(m) == from and mTo(m) == to
+            and (mPromo(m) == promo or (promo == 0 and mPromo(m) == 0)) then
+            makeMove(pos, m)
+            return E.fen(pos)
+        end
+    end
+    return nil
 end
 
 --==================================================================
 -- 3. SEARCH
 --==================================================================
 local MATE = 100000
+local MATE_IN_MAX = MATE - 500
 local INF = 16777216
+local CONTEMPT = 14
 
-local TT_BITS = 17
-local TT_SIZE = 1048576
+local TT_BITS = 18
+local TT_SIZE = 262144
 local TT_MASK = TT_SIZE - 1
 local ttKey, ttMove, ttScore, ttDepth, ttFlag = {}, {}, {}, {}, {}
 
 local deadline = 0
 local nodes = 0
+local qnodes = 0
 local stopped = false
 local yieldBudget = 0
+local checkBudget = 0
 local canYield = false
 
 local killers = {}
@@ -717,99 +1285,210 @@ for i = 0, 15 do
     for j = 0, 63 do history[i][j] = 0 end
 end
 
+local posHist = {}
+
+local movePool = {}
+local scorePool = {}
+for i = 0, 128 do
+    movePool[i] = {}
+    scorePool[i] = {}
+end
+local function acquireMoves(ply)
+    local t = movePool[ply] or {}
+    for i = #t, 1, -1 do t[i] = nil end
+    movePool[ply] = t
+    return t
+end
+local function acquireScores(ply)
+    local t = scorePool[ply] or {}
+    scorePool[ply] = t
+    return t
+end
+
 local function timeUp()
     return os.clock() > deadline
 end
 
 local function tickNodes()
-    if yieldBudget > 0 then
-        yieldBudget = yieldBudget - 1
-    else
-        yieldBudget = 2400
+    -- The clock is checked often so the deadline is honoured, but the
+    -- coroutine only yields every few thousand nodes. Each task.wait() costs a
+    -- whole frame, so yielding at every check would hand a big slice of the
+    -- think time back to the scheduler.
+    checkBudget = checkBudget - 1
+    if checkBudget > 0 then return end
+    checkBudget = 384
+    if timeUp() then stopped = true end
+    yieldBudget = yieldBudget - 1
+    if yieldBudget <= 0 then
+        yieldBudget = 9
         if canYield then task.wait() end
         if timeUp() then stopped = true end
     end
 end
 
+local function scoreToTT(s, ply)
+    if s > MATE_IN_MAX then return s + ply
+    elseif s < -MATE_IN_MAX then return s - ply end
+    return s
+end
+local function scoreFromTT(s, ply)
+    if s > MATE_IN_MAX then return s - ply
+    elseif s < -MATE_IN_MAX then return s + ply end
+    return s
+end
+
 local function moveScore(pos, m, ply, ttBest)
-    if m == ttBest then return 1000000 end
+    if m == ttBest then return 4194304 end
     local to = mTo(m)
     local victim = pos.b[to]
-    local score = 0
+    local promo = mPromo(m)
     if victim then
         local attacker = pos.b[mFrom(m)]
-        score = 100000 + VAL[ptype(victim)] * 10 - VAL[ptype(attacker)]
-    end
-    local promo = mPromo(m)
-    if promo ~= 0 then score = score + 900000 + VAL[promo] end
-    local k = killers[ply]
-    if m == k[1] then score = score + 800000
-    elseif m == k[2] then score = score + 790000 end
-    local p = pos.b[mFrom(m)]
-    if p then score = score + history[p][to] end
-    return score
-end
-
-local function sortMoves(pos, moves, ply, ttBest)
-    local n = #moves
-    if n < 2 then return end
-    local scores = {}
-    for i = 1, n do scores[i] = moveScore(pos, moves[i], ply, ttBest) end
-    for i = 2, n do
-        local m, s = moves[i], scores[i]
-        local j = i - 1
-        while j >= 1 and scores[j] < s do
-            moves[j + 1] = moves[j]
-            scores[j + 1] = scores[j]
-            j = j - 1
+        local vv = VAL[ptype(victim)] * 8
+        local av = VAL[ptype(attacker)]
+        -- A capture of something cheaper than the capturing piece is only
+        -- good if the target is loose. Without a full exchange evaluation
+        -- the safe heuristic is to order it behind quiet moves; searching it
+        -- in the right place is what stops it from eating the whole node
+        -- budget in the opening.
+        if vv + 400 < av then
+            return vv + (promo ~= 0 and VAL[promo] or 0)
         end
-        moves[j + 1] = m
-        scores[j + 1] = s
+        return 1048576 + vv - av + (promo ~= 0 and VAL[promo] or 0)
+    elseif promo ~= 0 then
+        return 1048576 + VAL[promo]
     end
+    local k = killers[ply]
+    if m == k[1] then return 524288
+    elseif m == k[2] then return 262144 end
+    local p = pos.b[mFrom(m)]
+    if p then
+        local h = history[p][to]
+        if h > 200000 then h = 200000 end
+        return h
+    end
+    return 0
 end
 
-local quiesce
+local function scoreMoves(pos, moves, ply, ttBest, scores)
+    local n = #moves
+    for i = 1, n do scores[i] = moveScore(pos, moves[i], ply, ttBest) end
+    return n
+end
+
+-- Lazy selection instead of a full sort: most nodes cut off after a move or
+-- two, so paying for a complete ordering every time is wasted work.
+local function pickNext(moves, scores, i, n)
+    local bi, bs = i, scores[i]
+    for j = i + 1, n do
+        if scores[j] > bs then
+            bi, bs = j, scores[j]
+        end
+    end
+    if bi ~= i then
+        moves[i], moves[bi] = moves[bi], moves[i]
+        scores[i], scores[bi] = scores[bi], scores[i]
+    end
+    return moves[i]
+end
 
 local function quiesce(pos, alpha, beta, ply)
     nodes = nodes + 1
+    qnodes = qnodes + 1
     tickNodes()
     if stopped then return 0 end
 
-    local stand = evaluate(pos)
-    if stand >= beta then return beta end
-    if stand > alpha then alpha = stand end
-    if ply > 32 then return stand end
-
-    local moves = genPseudo(pos, true)
-    sortMoves(pos, moves, ply, 0)
     local side = pos.side
     local enemy = (side == W) and B or W
-    for i = 1, #moves do
-        local m = moves[i]
-        local undo = makeMove(pos, m)
-        if isAttacked(pos, pos.kings[side + 1], enemy) then
-            unmakeMove(pos, m, undo)
-        else
-            local sc = -quiesce(pos, -beta, -alpha, ply + 1)
-            unmakeMove(pos, m, undo)
-            if stopped then return 0 end
-            if sc >= beta then return beta end
-            if sc > alpha then alpha = sc end
+
+    -- In check there is no stand-pat: every evasion has to be tried or the
+    -- search will happily "pass" out of a mate. In normal nodes the static
+    -- score is a valid lower bound.
+    local checked = inCheck(pos)
+    local stand
+    if checked then
+        stand = -INF
+    else
+        stand = evaluate(pos)
+        if stand >= beta then return stand end
+        if stand > alpha then alpha = stand end
+    end
+    if ply > 48 then
+        if checked then return -MATE + ply end
+        return stand
+    end
+
+    local moves = acquireMoves(ply)
+    genPseudo(pos, not checked, moves)
+    local scores = acquireScores(ply)
+    local n = scoreMoves(pos, moves, ply, 0, scores)
+
+    local legal = 0
+
+    for i = 1, n do
+        local m = pickNext(moves, scores, i, n)
+        local victim = pos.b[mTo(m)]
+        local take = 0
+        if victim then take = VAL[ptype(victim)] end
+        local promo = mPromo(m)
+        if promo ~= 0 then take = take + VAL[promo] end
+
+        local worthwhile = checked or (stand + take + 180 >= alpha)
+        if worthwhile and victim and not checked and stand + take + 120 < alpha then
+            -- cheap exchange test: a capture of a cheaper piece into a
+            -- defended square loses material and only grows the tree
+            local myVal = VAL[ptype(pos.b[mFrom(m)])]
+            if take < myVal and isAttacked(pos, mTo(m), enemy) then
+                worthwhile = false
+            end
+        end
+
+        if worthwhile then
+            local fromSq = mFrom(m)
+            local test = checked or ptype(pos.b[fromSq]) == KING or mFlag(m) == 2
+                or ALIGNED[fromSq][pos.kings[side + 1]]
+            local undo = makeMove(pos, m)
+            if test and isAttacked(pos, pos.kings[side + 1], enemy) then
+                unmakeMove(pos, m, undo)
+            else
+                legal = legal + 1
+                local sc = -quiesce(pos, -beta, -alpha, ply + 1)
+                unmakeMove(pos, m, undo)
+                if stopped then return 0 end
+                if sc >= beta then return sc end
+                if sc > alpha then alpha = sc end
+            end
         end
     end
+
+    if checked and legal == 0 then return -MATE + ply end
     return alpha
 end
 
 local function negamax(pos, depth, alpha, beta, ply, canNull)
     if stopped then return 0 end
 
+    posHist[ply] = pos.hash
+
+    if ply > 0 then
+        if pos.half >= 100 then return -CONTEMPT end
+        local limit = pos.half
+        if limit > ply then limit = ply end
+        local back = 2
+        while back <= limit do
+            if posHist[ply - back] == pos.hash then return -CONTEMPT end
+            back = back + 2
+        end
+    end
+
+    local pvNode = (beta - alpha) > 1
     local key = pos.hash
     local idx = band(key, TT_MASK)
     local ttM = 0
     if ttKey[idx] == key then
         ttM = ttMove[idx] or 0
-        if ttDepth[idx] >= depth then
-            local sc = ttScore[idx]
+        if not pvNode and ttDepth[idx] >= depth then
+            local sc = scoreFromTT(ttScore[idx], ply)
             local fl = ttFlag[idx]
             if fl == 0 then return sc
             elseif fl == 1 and sc >= beta then return sc
@@ -818,78 +1497,134 @@ local function negamax(pos, depth, alpha, beta, ply, canNull)
     end
 
     local checked = inCheck(pos)
-    if checked and ply < 40 then depth = depth + 1 end
+    if checked and ply < 48 then depth = depth + 1 end
     if depth <= 0 then
         return quiesce(pos, alpha, beta, ply)
+    end
+
+    -- Internal iterative deepening: a PV node with no move to try first pays
+    -- for one anyway by searching shallow, and gets the ordering back.
+    if pvNode and ttM == 0 and depth >= 5 and not checked and not stopped then
+        negamax(pos, depth - 2, alpha, beta, ply, false)
+        if ttKey[idx] == key then ttM = ttMove[idx] or 0 end
     end
 
     nodes = nodes + 1
     tickNodes()
     if stopped then return 0 end
 
-    if canNull and not checked and depth >= 3 and ply > 0 and beta < MATE - 400 and hasNonPawn(pos, pos.side) then
+    local side = pos.side
+    local enemy = (side == W) and B or W
+
+    local staticEval = nil
+    if not pvNode and not checked and depth <= 7 and beta < MATE_IN_MAX then
+        staticEval = evaluate(pos)
+        if staticEval - 88 * (depth - 1) >= beta then
+            return staticEval
+        end
+    end
+
+    if canNull and not pvNode and not checked and depth >= 3
+        and beta < MATE_IN_MAX and hasNonPawn(pos, side) then
         local epSave, hSave = pos.ep, pos.hash
         if pos.ep >= 0 then pos.hash = bxor(pos.hash, ZE[fileOf(pos.ep)]) end
-        pos.side = (pos.side == W) and B or W
+        pos.side = enemy
         pos.ep = -1
         pos.hash = bxor(pos.hash, ZS[1])
-        local sc = -negamax(pos, depth - 3, -beta, -beta + 1, ply + 1, false)
-        pos.side = (pos.side == W) and B or W
+        local R = 2 + depth // 4
+        local sc = -negamax(pos, depth - 1 - R, -beta, -beta + 1, ply + 1, false)
+        pos.side = side
         pos.ep = epSave
         pos.hash = hSave
         if stopped then return 0 end
-        if sc >= beta then return beta end
+        if sc >= beta then
+            if sc > MATE_IN_MAX then sc = beta end
+            return sc
+        end
     end
 
-    local moves = genPseudo(pos, false)
-    sortMoves(pos, moves, ply, ttM)
+    local moves = acquireMoves(ply)
+    genPseudo(pos, false, moves)
+    local scores = acquireScores(ply)
+    local n = scoreMoves(pos, moves, ply, ttM, scores)
 
-    local side = pos.side
-    local enemy = (side == W) and B or W
     local best = -INF
     local bestMove = 0
     local legalCount = 0
     local origAlpha = alpha
-    local reduceBase = checked and 0 or 1
+    local futility = (not pvNode) and (not checked) and depth <= 3
+    local futiBase = staticEval
 
-    for i = 1, #moves do
-        local m = moves[i]
-        local undo = makeMove(pos, m)
-        if isAttacked(pos, pos.kings[side + 1], enemy) then
-            unmakeMove(pos, m, undo)
-        else
-            legalCount = legalCount + 1
-            local isCapture = undo[4] ~= nil
-            local red = 0
-            if depth >= 3 and legalCount > 3 and reduceBase > 0
-                and not isCapture and mPromo(m) == 0 then
-                red = 1
-                if depth >= 6 and legalCount > 8 then red = 2 end
+    for i = 1, n do
+        local m = pickNext(moves, scores, i, n)
+        local to = mTo(m)
+        local isCapture = (pos.b[to] ~= nil) or (mFlag(m) == 2)
+        local promo = mPromo(m)
+        local quiet = (not isCapture) and promo == 0
+        local prune = false
+
+        if quiet and legalCount > 0 and best > -MATE_IN_MAX then
+            if futility then
+                if futiBase == nil then futiBase = evaluate(pos) end
+                if futiBase + 110 * depth <= alpha then prune = true end
+                if not prune and depth <= 2 and legalCount > 7 then prune = true end
             end
-            local sc
-            if legalCount == 1 then
-                sc = -negamax(pos, depth - 1, -beta, -alpha, ply + 1, true)
+            if not prune and depth <= 3 and legalCount > 14 then prune = true end
+        end
+
+        -- A capture that loses material after every recapture is not worth a
+        -- subtree at shallow depth; quiescence would reject it anyway.
+        if not prune and isCapture and not checked and legalCount > 0 and depth <= 2 and best > -MATE_IN_MAX then
+            if seeValue(pos, m) < -90 then prune = true end
+        end
+
+        if not prune then
+            local fromSq = mFrom(m)
+            local test = checked or ptype(pos.b[fromSq]) == KING or mFlag(m) == 2
+                or ALIGNED[fromSq][pos.kings[side + 1]]
+            local undo = makeMove(pos, m)
+            if test and isAttacked(pos, pos.kings[side + 1], enemy) then
+                unmakeMove(pos, m, undo)
             else
-                sc = -negamax(pos, depth - 1 - red, -alpha - 1, -alpha, ply + 1, true)
-                if not stopped and sc > alpha and sc < beta then
-                    sc = -negamax(pos, depth - 1, -beta, -alpha, ply + 1, true)
+                legalCount = legalCount + 1
+                local red = 0
+                if depth >= 3 and legalCount > 2 and quiet then
+                    red = math.floor(0.5 + math.log(depth) * math.log(legalCount) / 2.1)
+                    if pvNode then red = red - 1 end
+                    if red < 0 then red = 0 end
+                    if red > depth - 2 then red = depth - 2 end
                 end
-            end
-            unmakeMove(pos, m, undo)
-            if stopped then return 0 end
-            if sc > best then
-                best = sc
-                bestMove = m
-                if sc > alpha then
-                    alpha = sc
-                    if sc >= beta then
-                        if not isCapture then
-                            local k = killers[ply]
-                            if k[1] ~= m then k[2] = k[1]; k[1] = m end
-                            local p = pos.b[undo[1]]
-                            if p then history[p][undo[2]] = history[p][undo[2]] + depth * depth end
+
+                local sc
+                if legalCount == 1 then
+                    sc = -negamax(pos, depth - 1, -beta, -alpha, ply + 1, true)
+                else
+                    sc = -negamax(pos, depth - 1 - red, -alpha - 1, -alpha, ply + 1, true)
+                    if not stopped and sc > alpha and sc < beta then
+                        sc = -negamax(pos, depth - 1, -beta, -alpha, ply + 1, true)
+                    end
+                end
+                unmakeMove(pos, m, undo)
+                if stopped then return 0 end
+
+                if sc > best then
+                    best = sc
+                    bestMove = m
+                    if sc > alpha then
+                        alpha = sc
+                        if sc >= beta then
+                            if quiet then
+                                local k = killers[ply]
+                                if k[1] ~= m then k[2] = k[1]; k[1] = m end
+                                local p = pos.b[mFrom(m)]
+                                if p then
+                                    local hv = history[p][to] + depth * depth
+                                    if hv > 200000 then hv = 200000 end
+                                    history[p][to] = hv
+                                end
+                            end
+                            break
                         end
-                        break
                     end
                 end
             end
@@ -897,20 +1632,35 @@ local function negamax(pos, depth, alpha, beta, ply, canNull)
     end
 
     if legalCount == 0 then
-        if checked then return -MATE + ply else return 0 end
+        if checked then return -MATE + ply else return -CONTEMPT end
     end
 
     local fl
     if best <= origAlpha then fl = 2
     elseif best >= beta then fl = 1
     else fl = 0 end
-    ttKey[idx] = key
-    ttMove[idx] = bestMove
-    ttScore[idx] = best
-    ttDepth[idx] = depth
-    ttFlag[idx] = fl
+
+    if ttKey[idx] ~= key or depth >= (ttDepth[idx] or -1) then
+        ttKey[idx] = key
+        ttMove[idx] = bestMove
+        ttScore[idx] = scoreToTT(best, ply)
+        ttDepth[idx] = depth
+        ttFlag[idx] = fl
+    end
 
     return best
+end
+
+local function clearSearchState()
+    for i = 0, 128 do
+        killers[i][1] = 0
+        killers[i][2] = 0
+    end
+    for i = 0, 15 do
+        for j = 0, 63 do
+            history[i][j] = history[i][j] // 4
+        end
+    end
 end
 
 function E.search(fen, opt)
@@ -921,13 +1671,17 @@ function E.search(fen, opt)
 
     local pos = parseFen(fen)
     nodes = 0
+    qnodes = 0
     stopped = false
-    yieldBudget = 2400
-    deadline = os.clock() + thinkTime
-    for i = 0, 128 do killers[i][1] = 0; killers[i][2] = 0 end
-    for i = 0, 15 do
-        for j = 0, 63 do history[i][j] = 0 end
+    if opt.freshTT then
+        for i = 0, TT_MASK do ttKey[i] = -1 end
     end
+    undoTop = 0
+    yieldBudget = 9
+    checkBudget = 384
+    deadline = os.clock() + thinkTime
+    clearSearchState()
+    posHist[0] = pos.hash
 
     local rootMoves = genLegal(pos)
     if #rootMoves == 0 then
@@ -937,39 +1691,66 @@ function E.search(fen, opt)
     local bestMove = rootMoves[1]
     local bestScore = 0
     local reached = 0
-    local pvDepth = {}
+    local rootScores = {}
 
     for depth = 1, maxDepth do
-        local alpha, beta = -INF, INF
-        local iterBest, iterScore = 0, -INF
-        local iterScores = {}
-
-        for i = 2, #rootMoves do
-            if rootMoves[i] == bestMove then
-                rootMoves[i], rootMoves[1] = rootMoves[1], rootMoves[i]
-                break
-            end
+        local alpha, beta
+        if depth <= 3 or reached == 0 then
+            alpha, beta = -INF, INF
+        else
+            alpha = bestScore - 24
+            beta = bestScore + 24
         end
 
-        for i = 1, #rootMoves do
-            local m = rootMoves[i]
-            local undo = makeMove(pos, m)
-            local sc
-            if i == 1 then
-                sc = -negamax(pos, depth - 1, -beta, -alpha, 1, true)
-            else
-                sc = -negamax(pos, depth - 1, -alpha - 1, -alpha, 1, true)
-                if not stopped and sc > alpha then
-                    sc = -negamax(pos, depth - 1, -beta, -alpha, 1, true)
+        local iterBest, iterScore, iterScores = 0, -INF, {}
+        local attempts = 0
+
+        while true do
+            attempts = attempts + 1
+            iterBest, iterScore, iterScores = 0, -INF, {}
+            local a, b = alpha, beta
+
+            for i = 2, #rootMoves do
+                if rootMoves[i] == bestMove then
+                    rootMoves[i], rootMoves[1] = rootMoves[1], rootMoves[i]
+                    break
                 end
             end
-            unmakeMove(pos, m, undo)
+
+            for i = 1, #rootMoves do
+                local m = rootMoves[i]
+                local undo = makeMove(pos, m)
+                local sc
+                if i == 1 then
+                    sc = -negamax(pos, depth - 1, -b, -a, 1, true)
+                else
+                    sc = -negamax(pos, depth - 1, -a - 1, -a, 1, true)
+                    if not stopped and sc > a and sc < b then
+                        sc = -negamax(pos, depth - 1, -b, -a, 1, true)
+                    end
+                end
+                unmakeMove(pos, m, undo)
+                if stopped then break end
+                iterScores[m] = sc
+                if sc > iterScore then
+                    iterScore = sc
+                    iterBest = m
+                end
+                if sc > a then a = sc end
+            end
+
             if stopped then break end
-            iterScores[m] = sc
-            if sc > iterScore then
-                iterScore = sc
-                iterBest = m
-                if sc > alpha then alpha = sc end
+
+            local failLow = iterScore <= alpha
+            local failHigh = iterScore >= beta
+            if attempts < 3 and math.abs(iterScore) < MATE_IN_MAX and (failLow or failHigh) then
+                if failLow then
+                    alpha, beta = -INF, INF
+                else
+                    alpha, beta = iterScore - 60, INF
+                end
+            else
+                break
             end
         end
 
@@ -978,13 +1759,104 @@ function E.search(fen, opt)
             bestMove = iterBest
             bestScore = iterScore
             reached = depth
-            table.sort(rootMoves, function(a, b)
-                return (iterScores[a] or -INF) > (iterScores[b] or -INF)
+            rootScores = iterScores
+
+            local sorted = {}
+            for i = 1, #rootMoves do sorted[i] = rootMoves[i] end
+            table.sort(sorted, function(x, y)
+                return (iterScores[x] or -INF) > (iterScores[y] or -INF)
             end)
-            pvDepth[depth] = bestMove
+            rootMoves = sorted
         end
-        if math.abs(bestScore) > MATE - 200 then break end
+
+        if math.abs(bestScore) > MATE_IN_MAX then break end
         if os.clock() > deadline then break end
+        if reached >= maxDepth then break end
+    end
+
+    -- Practical layer: among moves that score nearly the same, take the one
+    -- that gives the opponent the most ways to go wrong. Weight and slack
+    -- come from the opponent model, so this does nothing against an engine
+    -- and leans in hard against a human who blunders.
+    local chosen = bestMove
+    local trapInfo = nil
+    local weight = opt.trapWeight or 0
+    if weight > 0 and reached >= 3 and #rootMoves > 1 then
+        -- the main search usually ends by tripping the deadline, which
+        -- leaves `stopped` latched. Give the practical layer its own short
+        -- slice so its verification searches can actually run.
+        stopped = false
+        deadline = os.clock() + math.max(0.05, math.min(0.35, thinkTime * 0.18))
+        local slack = opt.slack or 40
+        local candidates = {}
+        local trapVals = {}
+        for i = 1, #rootMoves do
+            local m = rootMoves[i]
+            local sc = rootScores[m]
+            if sc and sc >= bestScore - slack and math.abs(sc) < MATE_IN_MAX then
+                candidates[#candidates + 1] = m
+                if #candidates >= 7 then break end
+            end
+        end
+
+        -- rootScores from a PVS pass are bounds, not exact values, so a move
+        -- can look close to the best while actually being much worse. Verify
+        -- each candidate with a null-window search at the floor before it is
+        -- allowed into the practical layer.
+        local floorScore = bestScore - slack
+        local verifyDepth = math.max(1, reached - 1)
+        local verified = {}
+        local verifiedScore = {}
+        for i = 1, #candidates do
+            local m = candidates[i]
+            if m == bestMove then
+                verified[#verified + 1] = m
+                verifiedScore[m] = bestScore
+            elseif os.clock() <= deadline + thinkTime * 0.5 then
+                local undo = makeMove(pos, m)
+                local sc = -negamax(pos, verifyDepth - 1, -floorScore - 1, -floorScore, 1, false)
+                unmakeMove(pos, m, undo)
+                if not stopped and sc >= floorScore then
+                    verified[#verified + 1] = m
+                    -- a fail-soft null window returns at least the floor; the
+                    -- real value is somewhere at or above that bound
+                    verifiedScore[m] = math.max(sc, floorScore)
+                end
+            end
+        end
+
+        if #verified > 1 then
+            local bestVal, pick = -INF, verified[1]
+            local bestTrap = -INF
+            local avoidTrades = opt.avoidTrades == true
+            for i = 1, #verified do
+                local m = verified[i]
+                local f = 0
+                if os.clock() <= deadline + thinkTime * 0.3 then
+                    f = E.fumble(pos, m)
+                end
+                local sc = verifiedScore[m] or floorScore
+                local bonus = weight * f
+                local cap = slack * 0.55
+                if bonus > cap then bonus = cap end
+                local total = sc + bonus
+                if avoidTrades and pos.b[mTo(m)] then total = total - 22 end
+                trapVals[#trapVals + 1] = f
+                if total > bestVal then
+                    bestVal = total
+                    pick = m
+                    bestTrap = f
+                end
+            end
+            chosen = pick
+            trapInfo = { candidates = #verified, trap = bestTrap }
+            if chosen ~= bestMove then bestScore = verifiedScore[chosen] or bestScore end
+        end
+    end
+
+
+    if chosen ~= bestMove then
+        stopped = false
     end
 
     local mate = nil
@@ -993,9 +1865,10 @@ function E.search(fen, opt)
         if bestScore < 0 then mate = -mate end
     end
 
-    -- principal variation walk from the table
     local pv = {}
     local walkPos = parseFen(fen)
+    pv[#pv + 1] = chosen
+    makeMove(walkPos, chosen)
     for _ = 1, 6 do
         if stopped then break end
         local idx = band(walkPos.hash, TT_MASK)
@@ -1003,26 +1876,28 @@ function E.search(fen, opt)
         local m = ttMove[idx]
         if not m or m == 0 then break end
         local legal = genLegal(walkPos)
-        local ok = false
+        local okm = false
         for i = 1, #legal do
-            if legal[i] == m then ok = true; break end
+            if legal[i] == m then okm = true; break end
         end
-        if not ok then break end
+        if not okm then break end
         pv[#pv + 1] = m
         makeMove(walkPos, m)
     end
 
     return {
-        move = bestMove,
+        move = chosen,
         score = bestScore,
         depth = reached,
         nodes = nodes,
+        qnodes = qnodes,
         pv = pv,
         mate = mate,
         legal = rootMoves,
+        scores = rootScores,
+        trap = trapInfo,
     }
 end
-
 local function sqName(sq)
     return string.char(97 + fileOf(sq)) .. tostring(rankOf(sq) + 1)
 end
@@ -1041,6 +1916,240 @@ function E.describe(m)
     local pl = promoLetter(mPromo(m))
     if pl then s = s .. pl end
     return s
+end
+
+--==================================================================
+-- 3b. OPPONENT MODEL
+--==================================================================
+-- Watches what the other side actually does and builds a picture of how
+-- they play: how much material they hand over per move, how often they
+-- capture or give check, how fast they move. The engine uses that to
+-- decide between "play the objectively best move" and "play the move
+-- that gives them the most chances to go wrong".
+
+local OM = {
+    moves = 0,
+    captures = 0,
+    checks = 0,
+    pawnMoves = 0,
+    queenMoves = 0,
+    lossSum = 0,
+    lossCount = 0,
+    blunders = 0,
+    quickMoves = 0,
+    slowMoves = 0,
+    lastAfter = nil,
+}
+
+local function pieceCounts(pos, color)
+    local c = { 0, 0, 0, 0, 0, 0 }
+    for sq = 0, 63 do
+        local p = pos.b[sq]
+        if p and pcolor(p) == color then
+            local t = ptype(p)
+            c[t] = c[t] + 1
+        end
+    end
+    return c
+end
+
+function E.resetModel()
+    OM.moves = 0
+    OM.captures = 0
+    OM.checks = 0
+    OM.pawnMoves = 0
+    OM.queenMoves = 0
+    OM.lossSum = 0
+    OM.lossCount = 0
+    OM.blunders = 0
+    OM.quickMoves = 0
+    OM.slowMoves = 0
+    OM.lastAfter = nil
+end
+
+-- beforeFen is the position right after our move (opponent to move),
+-- afterFen is what came back to us. The difference is their move.
+function E.observe(beforeFen, afterFen, elapsed)
+    if not beforeFen or not afterFen or beforeFen == afterFen then return end
+    if OM.lastAfter == afterFen then return end
+    OM.lastAfter = afterFen
+
+    local ok = pcall(function()
+        local pb = parseFen(beforeFen)
+        local pa = parseFen(afterFen)
+        local opp = pb.side
+        local mine = 1 - opp
+
+        local cb = pieceCounts(pb, mine)
+        local ca = pieceCounts(pa, mine)
+
+        local materialLoss = 0
+        local captured = false
+        for t = PAWN, QUEEN do
+            local lost = cb[t] - ca[t]
+            if lost > 0 then
+                materialLoss = materialLoss + lost * VAL[t]
+                captured = true
+            end
+        end
+
+        local theirMove = (pa.side == mine)
+        if not theirMove then return end
+
+        -- exactly one move must have been played between the snapshots,
+        -- otherwise the sample is a two-ply gap and would poison the model
+        local diffs = 0
+        for sq = 0, 63 do
+            if pb.b[sq] ~= pa.b[sq] then diffs = diffs + 1 end
+        end
+        if diffs < 2 or diffs > 4 then return end
+
+        -- they gave check if our king is attacked in the new position
+        local gaveCheck = isAttacked(pa, pa.kings[mine + 1], opp)
+
+        -- pawn move detection: their pawn squares changed
+        local pawnMoved = false
+        local queenMoved = false
+        for sq = 0, 63 do
+            local a = pa.b[sq]
+            if a and pcolor(a) == opp and ptype(a) == PAWN and pb.b[sq] ~= a then
+                pawnMoved = true
+            end
+            if a and pcolor(a) == opp and ptype(a) == QUEEN and pb.b[sq] ~= a then
+                queenMoved = true
+            end
+        end
+
+        local evalBefore = evaluate(pb)      -- opponent's perspective
+        local evalAfter = -evaluate(pa)      -- also opponent's perspective
+        local loss = evalBefore - evalAfter
+        if loss < 0 then loss = 0 end
+        if loss > 900 then loss = 900 end
+
+        OM.moves = OM.moves + 1
+        if captured then OM.captures = OM.captures + 1 end
+        if gaveCheck then OM.checks = OM.checks + 1 end
+        if pawnMoved then OM.pawnMoves = OM.pawnMoves + 1 end
+        if queenMoved then OM.queenMoves = OM.queenMoves + 1 end
+
+        OM.lossSum = OM.lossSum + loss
+        OM.lossCount = OM.lossCount + 1
+        if loss >= 150 then OM.blunders = OM.blunders + 1 end
+
+        if type(elapsed) == "number" then
+            if elapsed < 1.5 then OM.quickMoves = OM.quickMoves + 1
+            elseif elapsed > 6 then OM.slowMoves = OM.slowMoves + 1 end
+        end
+    end)
+    return ok
+end
+
+function E.profile()
+    local p = {
+        label = "probing",
+        weight = 0.35,
+        slack = 45,
+        aggression = 0.5,
+        accuracy = 0.5,
+        avoidTrades = false,
+        samples = OM.moves,
+    }
+    if OM.moves < 4 then return p end
+
+    local avgLoss = OM.lossSum / math.max(1, OM.lossCount)
+    local blunderRate = OM.blunders / math.max(1, OM.lossCount)
+    local capRate = OM.captures / OM.moves
+    local checkRate = OM.checks / OM.moves
+    local aggression = math.clamp(capRate * 1.7 + checkRate * 2.4, 0, 1)
+    local accuracy = math.clamp(1 - avgLoss / 240, 0, 1)
+
+    p.aggression = aggression
+    p.accuracy = accuracy
+    p.avgLoss = avgLoss
+    p.blunderRate = blunderRate
+
+    local strength
+    if avgLoss < 55 and blunderRate < 0.12 then
+        strength = "strong"
+        p.weight = 0
+        p.slack = 0
+    elseif avgLoss < 95 and blunderRate < 0.22 then
+        strength = "solid"
+        p.weight = 0.45
+        p.slack = 35
+    elseif avgLoss < 165 then
+        strength = "loose"
+        p.weight = 0.85
+        p.slack = 50
+    else
+        strength = "fragile"
+        p.weight = 1.15
+        p.slack = 65
+    end
+
+    local style
+    if aggression > 0.55 then style = "aggressive"
+    elseif aggression < 0.26 then style = "passive"
+    else style = "balanced" end
+
+    p.label = strength .. "/" .. style
+
+    -- a cautious opponent who is not giving anything away wants a quiet
+    -- position; keep the pieces on and let them run out of ideas
+    if aggression < 0.3 and accuracy > 0.5 then
+        p.avoidTrades = true
+    end
+
+    -- someone who moves instantly is following premoves or a pattern;
+    -- force them to recalculate with checks and threats
+    if OM.quickMoves > OM.moves * 0.5 then
+        p.weight = math.min(p.weight + 0.25, 1.5)
+        p.slack = p.slack + 20
+    end
+
+    return p
+end
+
+-- How many ways can the opponent go wrong after this move? Weighted by
+-- how natural each reply looks, so an obvious capture that loses is worth
+-- far more than an obscure knight shuffle that loses.
+function E.fumble(pos, m)
+    local undo = makeMove(pos, m)
+    local replies = genLegal(pos)
+    local n = #replies
+    if n == 0 then
+        unmakeMove(pos, m, undo)
+        return 4000
+    end
+
+    local totalW, totalLoss, bestThem = 0, 0, -INF
+    local scores = {}
+    for i = 1, n do
+        local r = replies[i]
+        local u2 = makeMove(pos, r)
+        local ours = evaluate(pos)
+        unmakeMove(pos, r, u2)
+        local theirs = -ours
+        scores[i] = theirs
+        if theirs > bestThem then bestThem = theirs end
+    end
+
+    local bb = pos.b
+    for i = 1, n do
+        local r = replies[i]
+        local w = 1
+        if bb[mTo(r)] then w = 3.2 end
+        if mPromo(r) ~= 0 then w = w + 2 end
+        local loss = bestThem - scores[i]
+        if loss < 0 then loss = 0 end
+        if loss > 800 then loss = 800 end
+        totalW = totalW + w
+        totalLoss = totalLoss + loss * w
+    end
+
+    unmakeMove(pos, m, undo)
+    if totalW <= 0 then return 0 end
+    return totalLoss / totalW
 end
 
 --==================================================================
@@ -1105,6 +2214,10 @@ local state = {
     status = "waiting for board",
     evalText = "-",
     bestText = "-",
+    styleText = "-",
+    trapText = "-",
+    lastOurFen = nil,
+    oppThinkAt = nil,
     depthText = "-",
     pvText = "-",
     clockText = "-",
@@ -1157,6 +2270,33 @@ local PERSIST_KEYS = {
     "thinkTime", "mimicEnabled", "mimicSpread", "impatient", "human",
     "humanMax", "minMoveTime",
 }
+
+local DEFAULT_SETTINGS = {}
+for _, k in ipairs(PERSIST_KEYS) do DEFAULT_SETTINGS[k] = state[k] end
+
+-- Guard rails: a stale or hand-edited settings file must never be able to
+-- turn the engine into a weak one.
+local LIMITS = {
+    depthCap = { 12, 64 }, thinkMin = { 0.3, 8 }, thinkMax = { 0.3, 12 },
+    thinkTime = { 0.3, 12 }, mimicSpread = { 0, 10 },
+    humanMax = { 0, 1.5 }, minMoveTime = { 0.05, 1.5 },
+}
+local function sanitizeSettings()
+    for k, lim in pairs(LIMITS) do
+        local v = tonumber(state[k])
+        if not v then v = DEFAULT_SETTINGS[k] end
+        state[k] = math.clamp(v, lim[1], lim[2])
+    end
+    if state.thinkMode ~= "rand" and state.thinkMode ~= "fixed" then
+        state.thinkMode = DEFAULT_SETTINGS.thinkMode
+    end
+    if state.thinkMin > state.thinkMax then
+        state.thinkMin, state.thinkMax = state.thinkMax, state.thinkMin
+    end
+    for _, k in ipairs({ "enabled", "autoNext", "mimicEnabled", "impatient", "human" }) do
+        if type(state[k]) ~= "boolean" then state[k] = DEFAULT_SETTINGS[k] end
+    end
+end
 
 local function haveFileApi()
     return type(writefile) == "function" and type(readfile) == "function"
@@ -1211,6 +2351,7 @@ local function loadSettings()
     if type(pos) == "table" and type(pos.x) == "number" and type(pos.y) == "number" then
         state.uiPos = { x = pos.x, y = pos.y }
     end
+    sanitizeSettings()
     savedSignature = settingsSignature(settingsSnapshot())
     return true
 end
@@ -1435,6 +2576,10 @@ local function noteMatch()
         state.lastSubmitPly = -1
         state.moves = 0
         state.log = {}
+        state.lastOurFen = nil
+        state.oppThinkAt = nil
+        state.styleText = "-"
+        if E.resetModel then pcall(E.resetModel) end
     end
 end
 
@@ -1536,6 +2681,32 @@ local function thinkAndMove()
         end
         local beforePly = plyNow()
 
+        -- learn from whatever they just played
+        if state.lastOurFen and state.lastOurFen ~= fen then
+            local theirThink = nil
+            if state.oppThinkAt then theirThink = os.clock() - state.oppThinkAt end
+            pcall(E.observe, state.lastOurFen, fen, theirThink)
+        end
+        local profile = E.profile()
+        -- Bots do not have the human failure modes the trap layer is built
+        -- around: they do not tilt, rush, or fall for a tempting capture they
+        -- have already calculated. Against a bot, pure strength only.
+        local vsBot = false
+        if state.lg then
+            if state.lg._isBotGameLayout then
+                vsBot = true
+            else
+                local okS, cfg = pcall(function() return state.lg._settings end)
+                if okS and type(cfg) == "table" and cfg.BotId and cfg.BotId ~= "" then
+                    vsBot = true
+                end
+            end
+        end
+        if vsBot then
+            profile = { label = "bot: no trap", weight = 0, slack = 0, avoidTrades = false }
+        end
+        state.styleText = profile.label
+
         local budget = computeThinkTime()
         state.thinkText = string.format("%.1fs", budget)
         local extraWait = 0
@@ -1543,12 +2714,28 @@ local function thinkAndMove()
             extraWait = math.random() * math.max(0, state.humanMax)
             if extraWait > budget * 0.4 then extraWait = budget * 0.4 end
         end
-        local searchTime = math.max(0.18, budget - extraWait)
+        -- leave a slice of the budget for the practical/trap layer that runs
+        -- after the main search, so the whole move still lands inside the
+        -- human-looking window
+        local searchTime = math.max(0.18, (budget - extraWait) * 0.8)
 
         state.status = "thinking"
         local t0 = os.clock()
-        local res = E.search(fen, { depth = state.depthCap, time = searchTime, yield = true })
+        local res = E.search(fen, {
+            depth = state.depthCap,
+            time = searchTime,
+            yield = true,
+            trapWeight = profile.weight,
+            slack = profile.slack,
+            avoidTrades = profile.avoidTrades,
+        })
         local elapsed = os.clock() - t0
+        state.styleText = profile.label
+        if res.trap then
+            state.trapText = string.format("%d cands / %.0f", res.trap.candidates or 0, res.trap.trap or 0)
+        else
+            state.trapText = "-"
+        end
 
         if state.destroyed then return end
         if not res.move then
@@ -1616,6 +2803,19 @@ local function thinkAndMove()
         else
             state.status = "move not registered"
             log("retry " .. uci)
+        end
+
+        -- snapshot the position we handed them; the next time we get the
+        -- board back, the difference is exactly their move. Only take the
+        -- snapshot once the move has actually registered, otherwise we would
+        -- sample our own position as if it were theirs.
+        if advanced then
+            local afterFen = readFen()
+            if afterFen then state.lastOurFen = afterFen end
+            state.oppThinkAt = os.clock()
+        else
+            state.lastOurFen = nil
+            state.oppThinkAt = nil
         end
     end)
 
@@ -1935,7 +3135,31 @@ local function makeNativeUi()
 
     local header = card:FindFirstChild("Header")
     local title = header and header:FindFirstChild("Title")
-    if title then title.Text = "CHESS GOD" end
+    if title then
+        title.Text = "CHESS GOD"
+        -- original header spot; the credit sits under it, left edges aligned
+        title.Position = UDim2.new(0, 16, 0, 10)
+    end
+    -- tiny credit, left of the title and vertically centred on it
+    if header then
+        local credit = header:FindFirstChild("Credit")
+        if not credit then
+            credit = Instance.new("TextLabel")
+            credit.Name = "Credit"
+            credit.Font = Enum.Font.GothamMedium
+            credit.TextSize = 8
+            credit.TextColor3 = Color3.fromRGB(255, 255, 255)
+            credit.TextTransparency = 0.65
+            credit.TextXAlignment = Enum.TextXAlignment.Left
+            credit.TextYAlignment = Enum.TextYAlignment.Center
+            credit.BackgroundTransparency = 1
+            credit.ZIndex = title and title.ZIndex or 2
+            credit.Parent = header
+        end
+        credit.Text = "made by @dread.w"
+        credit.Position = UDim2.new(0, title and title.Position.X.Offset or 16, 0, 40)
+        credit.Size = UDim2.new(0, 140, 0, 14)
+    end
     local closeBtn = header and header:FindFirstChild("CloseButton")
     if closeBtn then
         onClick(closeBtn, function()
@@ -1984,7 +3208,95 @@ local function makeNativeUi()
         return r, label
     end
 
-    local function addToggle(text, get, set)
+    -- Outlined "i" matching the game's own controls. Hovering or tapping
+    -- shows the definition directly above the circle, with no popup box.
+    local function addHint(row, def)
+        if not def or def == "" then return nil end
+        local label = row:FindFirstChild("Label")
+        local dot = Instance.new("TextButton")
+        dot.Name = "InfoDot"
+        dot.Size = UDim2.fromOffset(18, 18)
+        dot.BackgroundTransparency = 1
+        dot.BorderSizePixel = 0
+        dot.Text = "i"
+        dot.TextColor3 = Color3.fromRGB(255, 255, 255)
+        dot.TextTransparency = 0.35
+        dot.Font = Enum.Font.GothamMedium
+        dot.TextSize = 11
+        dot.ZIndex = 12
+        dot.AutoButtonColor = false
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0.5, 0)
+        corner.Parent = dot
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Color3.fromRGB(255, 255, 255)
+        stroke.Transparency = 0.45
+        stroke.Thickness = 1
+        stroke.Parent = dot
+        dot.Parent = row
+
+        local tip = Instance.new("TextLabel")
+        tip.Name = "InfoTip"
+        tip.BackgroundTransparency = 1
+        tip.BorderSizePixel = 0
+        tip.Size = UDim2.fromOffset(220, 0)
+        tip.AutomaticSize = Enum.AutomaticSize.Y
+        tip.Font = Enum.Font.GothamMedium
+        tip.TextSize = 11
+        tip.TextColor3 = Color3.fromRGB(255, 255, 255)
+        tip.TextWrapped = true
+        tip.TextXAlignment = Enum.TextXAlignment.Center
+        tip.TextYAlignment = Enum.TextYAlignment.Center
+        tip.ZIndex = 20
+        tip.Visible = false
+        tip.Text = def
+        tip.Parent = card or gui
+        local outline = Instance.new("UIStroke")
+        outline.Color = Color3.fromRGB(0, 0, 0)
+        outline.Transparency = 0.25
+        outline.Thickness = 1
+        outline.Parent = tip
+
+        local function placeDot()
+            if not label then return end
+            local rx, ry = row.AbsolutePosition.X, row.AbsolutePosition.Y
+            local lx = label.AbsolutePosition.X - rx
+            local ly = label.AbsolutePosition.Y - ry
+            local tw = label.TextBounds.X
+            if tw <= 0 then tw = 120 end
+            dot.Position = UDim2.fromOffset(lx + tw + 8,
+                ly + label.AbsoluteSize.Y * 0.5 - 9)
+        end
+        placeDot()
+        task.defer(function() pcall(placeDot) end)
+
+        local function placeTip()
+            local ox = card and card.AbsolutePosition.X or 0
+            local oy = card and card.AbsolutePosition.Y or 0
+            local cw = card and card.AbsoluteSize.X or viewport.X
+            local th = tip.TextBounds.Y + 12
+            if th < 26 then th = 26 end
+            local px = dot.AbsolutePosition.X - ox - (220 - 18) * 0.5
+            local py = dot.AbsolutePosition.Y - oy - th - 6
+            if px < 0 then px = 0 end
+            if px + 220 > cw then px = math.max(0, cw - 220) end
+            tip.Position = UDim2.fromOffset(px, py)
+        end
+        local pinned = false
+        local function show() placeTip(); tip.Visible = true end
+        local function hide() if not pinned then tip.Visible = false end end
+        dot.MouseEnter:Connect(show)
+        dot.MouseLeave:Connect(hide)
+        dot.MouseButton1Click:Connect(function()
+            pinned = not pinned
+            if pinned then show() else tip.Visible = false end
+        end)
+        tip.MouseEnter:Connect(function() tip.Visible = true end)
+        tip.MouseLeave:Connect(hide)
+        return dot
+    end
+
+    local function addToggle(text, get, set, def)
         local r, label = addRowShell(text)
         local switch = r:FindFirstChild("Switch")
         local function paint(v)
@@ -1999,10 +3311,11 @@ local function makeNativeUi()
             requestSave()
         end)
         handles.syncs[#handles.syncs + 1] = function() paint(get()) end
+        addHint(r, def)
         return r
     end
 
-    local function addCycle(text, values, get, set, fmt)
+    local function addCycle(text, values, get, set, fmt, def)
         local r, label = addRowShell(text)
         local switch = r:FindFirstChild("Switch")
         if switch then switch:Destroy() end
@@ -2025,10 +3338,11 @@ local function makeNativeUi()
             requestSave()
         end)
         handles.syncs[#handles.syncs + 1] = render
+        addHint(r, def)
         return r
     end
 
-    local function addAction(text, fn)
+    local function addAction(text, fn, def)
         local r, label = addRowShell(text)
         local switch = r:FindFirstChild("Switch")
         if switch then switch:Destroy() end
@@ -2036,6 +3350,7 @@ local function makeNativeUi()
             local ok, err = pcall(fn)
             if not ok then log(tostring(err):sub(1, 60)) end
         end)
+        addHint(r, def)
         return r
     end
 
@@ -2058,7 +3373,7 @@ local function makeNativeUi()
 
     -- Native slider row: Label top-left, Value top-right, Track with a white
     -- knob and an amber fill underneath. Drag anywhere on the track.
-    local function addSlider(text, min, max, step, get, set, fmt)
+    local function addSlider(text, min, max, step, get, set, fmt, def)
         local r = srcSlider:Clone()
         r.Name = text
         r.Size = UDim2.new(1, 0, 0, 68)
@@ -2141,73 +3456,94 @@ local function makeNativeUi()
 
         render()
         handles.syncs[#handles.syncs + 1] = render
+        addHint(r, def)
         return r
     end
 
     addSection("BOT CONTROL")
 
-    addToggle("Auto play", function() return state.enabled end, function(v) state.enabled = v end)
-    addToggle("Auto next game", function() return state.autoNext end, function(v) state.autoNext = v end)
+    addToggle("Auto play", function() return state.enabled end, function(v) state.enabled = v end,
+        "On: the bot plays your moves for you.")
+    addToggle("Auto next game", function() return state.autoNext end, function(v) state.autoNext = v end,
+        "On: starts another game when one finishes.")
     addAction("Rebind to board", function()
         state.bv, state.lg, state.replica = nil, nil, nil
         refreshBindings()
         installNoConceal()
         log("rebound")
-    end)
+    end, "Reconnects to the board if the bot stops following it.")
     addAction("Reset timing sample", function()
         state.oppTimes = {}
         state.oppStartAt = nil
         state.oppStartPly = nil
         state.clockInitial = nil
         log("timing reset")
-    end)
+    end, "Forgets the opponent's measured thinking speed.")
+    addAction("Restore defaults", function()
+        for _, k in ipairs(PERSIST_KEYS) do state[k] = DEFAULT_SETTINGS[k] end
+        sanitizeSettings()
+        requestSave()
+        for _, fn in ipairs(handles.syncs) do pcall(fn) end
+        log("defaults restored")
+    end, "Puts every setting back to a safe default.")
 
     addSection("TIMING")
 
-    addToggle("Mimic opponent", function() return state.mimicEnabled end, function(v) state.mimicEnabled = v end)
+    addToggle("Mimic opponent", function() return state.mimicEnabled end, function(v) state.mimicEnabled = v end,
+        "On: think about as long as the opponent does.")
     addSlider("Mimic range", 0, 10, 0.1,
         function() return state.mimicSpread end,
         function(v) state.mimicSpread = v end,
-        function(v) return string.format("\194\177%.1fs", v) end)
-    addToggle("Clock impatience", function() return state.impatient end, function(v) state.impatient = v end)
-    addToggle("Human delays", function() return state.human end, function(v) state.human = v end)
+        function(v) return string.format("\194\177%.1fs", v) end,
+        "How much the copied think time varies each move.")
+    addToggle("Clock impatience", function() return state.impatient end, function(v) state.impatient = v end,
+        "On: thinks faster as your clock runs down.")
+    addToggle("Human delays", function() return state.human end, function(v) state.human = v end,
+        "On: waits a moment before sending a move.")
     addSlider("Human delay", 0, 1.5, 0.02,
         function() return state.humanMax end,
         function(v) state.humanMax = v end,
-        function(v) return string.format("%.2fs", v) end)
+        function(v) return string.format("%.2fs", v) end,
+        "Longest extra wait before a move is sent.")
     addCycle("Think mode", { "rand", "fixed" },
         function() return state.thinkMode end,
         function(v) state.thinkMode = v end,
-        function(v) return tostring(v) end)
+        function(v) return tostring(v) end,
+        "Timed games: a random window or a fixed time.")
     addSlider("Random min", 0.2, 8, 0.1,
         function() return state.thinkMin end,
         function(v)
             state.thinkMin = v
             if state.thinkMax < v then state.thinkMax = v end
         end,
-        function(v) return string.format("%.1fs", v) end)
+        function(v) return string.format("%.1fs", v) end,
+        "Shortest think time in random mode.")
     addSlider("Random max", 0.2, 12, 0.1,
         function() return state.thinkMax end,
         function(v)
             state.thinkMax = v
             if state.thinkMin > v then state.thinkMin = v end
         end,
-        function(v) return string.format("%.1fs", v) end)
+        function(v) return string.format("%.1fs", v) end,
+        "Longest think time in random mode.")
     addSlider("Fixed time", 0.2, 12, 0.1,
         function() return state.thinkTime end,
         function(v) state.thinkTime = v end,
-        function(v) return string.format("%.1fs", v) end)
+        function(v) return string.format("%.1fs", v) end,
+        "Think time used when the mode is fixed.")
 
     addSection("ENGINE")
 
-    addSlider("Search depth", 8, 64, 1,
+    addSlider("Search depth", 12, 64, 1,
         function() return state.depthCap end,
         function(v) state.depthCap = math.floor(v) end,
-        function(v) return string.format("%d ply", math.floor(v)) end)
+        function(v) return string.format("%d ply", math.floor(v)) end,
+        "Maximum search depth. Higher is stronger.")
     addSlider("Min move time", 0.05, 1.5, 0.05,
         function() return state.minMoveTime end,
         function(v) state.minMoveTime = v end,
-        function(v) return string.format("%.2fs", v) end)
+        function(v) return string.format("%.2fs", v) end,
+        "Shortest think time used when a game clock is running.")
 
     addSection("STATE")
 
@@ -2216,12 +3552,14 @@ local function makeNativeUi()
     local bestLabel = addInfo(11)
     local lineLabel = addInfo(10)
     local clockLabel = addInfo(10)
+    local styleLabel = addInfo(10)
     local logLabel = addInfo(10)
     handles.statusLabel = statusLabel
     handles.evalLabel = evalLabel
     handles.bestLabel = bestLabel
     handles.lineLabel = lineLabel
     handles.clockLabel = clockLabel
+    handles.styleLabel = styleLabel
     handles.logLabel = logLabel
 
     -- The game slides its card up from below the screen by tweening the Main
@@ -2420,6 +3758,9 @@ local function makeNativeUi()
             bestLabel.Text = "best " .. state.bestText .. "    moves " .. state.moves
             lineLabel.Text = "line " .. state.pvText
             clockLabel.Text = "clock " .. state.clockText .. "   opp " .. state.oppText .. "   think " .. state.thinkText
+            if styleLabel then
+                styleLabel.Text = "opponent " .. (state.styleText or "-") .. "   trap " .. (state.trapText or "-")
+            end
             logLabel.Text = state.lastError and ("! " .. state.lastError) or table.concat(state.log, "   ")
         end,
     }
@@ -2605,6 +3946,7 @@ installNoConceal()
 
 local restoredSettings = loadSettings()
 if restoredSettings then log("settings restored") end
+sanitizeSettings()
 
 local bootAt = os.clock()
 local uiRef = makeUi(false)
