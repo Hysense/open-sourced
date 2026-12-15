@@ -20,7 +20,7 @@
     - never acts off-turn, never spams the remote
 ]]
 
-getgenv().ChessGodBuild = "v6-oneback4-20261214"
+getgenv().ChessGodBuild = "v23-endgame-20261214"
 
 if getgenv().ChessGod and getgenv().ChessGod.Destroy then
     pcall(function() getgenv().ChessGod.Destroy() end)
@@ -73,7 +73,7 @@ local VAL = { 100, 320, 335, 500, 950, 20000 }
 -- Phase weights and the per-square material tables are filled in section 2,
 -- but makeMove and parseFen both touch them, so the names have to exist here.
 local PHASE_ADD = { 0, 1, 1, 2, 4, 0 }
-local PHASE_MAX = 24
+local PHASE_MAX = 48
 local PSTW_MG, PSTW_EG, PSTB_MG, PSTB_EG = {}, {}, {}, {}
 
 local function pc(color, t) return color * 8 + t end
@@ -1294,7 +1294,8 @@ local function evaluate(pos)
     score = (pos.side == W) and (score + 10) or (-score + 10)
 
     -- King-and-pawn endings are decided by opposition and king proximity.
-    if pos.ph <= 4 then
+    -- Old cutoff was 4 pawns, so a five-pawn ending got none of this at all.
+    if pos.ph <= 10 then
         local wk, bk = pos.kings[1], pos.kings[2]
         local df = (wk % 8) - (bk % 8); if df < 0 then df = -df end
         local dr = (wk // 8) - (bk // 8); if dr < 0 then dr = -dr end
@@ -1305,7 +1306,26 @@ local function evaluate(pos)
         elseif dist == 1 then
             eg = eg + ((pos.side == W) and 8 or -8)
         end
-        score = score + eg * (1 - mgw)
+        local scale = (pos.ph <= 4) and 1 or ((10 - pos.ph) / 6)
+
+        -- Whose king is closer to the enemy pawns wins them. Small and
+        -- scaled: it breaks the near-equal shuffling that loses these games.
+        local function pawnDist(king, color)
+            local best = 14
+            for sq = 0, 63 do
+                local p = pos.b[sq]
+                if p and pcolor(p) == color and ptype(p) == PAWN then
+                    local d = math.abs(sq % 8 - king % 8)
+                        + math.abs(sq // 8 - king // 8)
+                    if d < best then best = d end
+                end
+            end
+            return best
+        end
+        local wd = pawnDist(wk, B)
+        local bd = pawnDist(bk, W)
+        local prox = (bd - wd) * 3
+        score = score + (eg + prox) * (1 - mgw) * scale
     end
 
     return score
@@ -1379,9 +1399,9 @@ end
 -- not legal in that position.
 function E.apply(fen, uci)
     local pos = parseFen(fen)
-    local from = FENX.sq[string.sub(uci, 1, 2)]
-    local to = FENX.sq[string.sub(uci, 3, 4)]
-    local promoCh = string.sub(uci, 5, 5)
+    local from = FENX.sq[string.sub(uci, 1, 2):lower()]
+    local to = FENX.sq[string.sub(uci, 3, 4):lower()]
+    local promoCh = string.sub(uci, 5, 5):lower()
     if not from or not to then return nil end
     local promo = FENX.promo[promoCh] or 0
     local moves = genLegal(pos)
@@ -1402,7 +1422,7 @@ end
 local MATE = 100000
 local MATE_IN_MAX = MATE - 500
 local INF = 16777216
-local CONTEMPT = 14
+local CONTEMPT = 60
 
 local TT_BITS = 18
 local TT_SIZE = 262144
@@ -1626,7 +1646,7 @@ local function negamax(pos, depth, alpha, beta, ply, canNull)
         -- A draw saves the worse side. Only the better side is punished for
         -- allowing it, so a lost position can still take the 50-move draw.
         if pos.half >= 100 then
-            return (evaluate(pos) > 0) and -CONTEMPT or 0
+            return (evaluate(pos) > -180) and -CONTEMPT or 0
         end
         local limit = pos.half
         local extra = E.gameHist and #E.gameHist or 0
@@ -1634,7 +1654,7 @@ local function negamax(pos, depth, alpha, beta, ply, canNull)
         local back = 2
         while back <= limit do
             if posHist[ply - back] == pos.hash then
-                return (evaluate(pos) > 0) and -CONTEMPT or 0
+                return (evaluate(pos) > -180) and -CONTEMPT or 0
             end
             back = back + 2
         end
@@ -1870,6 +1890,7 @@ function E.search(fen, opt)
     opt = opt or {}
     local maxDepth = opt.depth or 64
     local thinkTime = opt.time or 1.2
+    local hardDeadline = opt.turnDeadline or INF
     canYield = opt.yield ~= false
 
     local pos = parseFen(fen)
@@ -1889,8 +1910,10 @@ function E.search(fen, opt)
     for k in pairs(posHist) do posHist[k] = nil end
     local hist = opt.hist or E.gameHist
     if type(hist) == "table" then
-        for i = 1, #hist do
-            posHist[-i] = hist[#hist - i + 1]
+        -- hist[n] is the position after n-1 plies; hist[#hist] is the root.
+        -- Negative plies must therefore start one entry before the root.
+        for i = 1, #hist - 1 do
+            posHist[-i] = hist[#hist - i]
         end
     end
     posHist[0] = pos.hash
@@ -1986,6 +2009,31 @@ function E.search(fen, opt)
         if reached >= maxDepth then break end
     end
 
+    -- Endgame progress. With little material and a rising halfmove clock an
+    -- equal evaluation makes the search shuffle forever into the fifty-move
+    -- rule. A tiny preference for pawn moves and captures breaks the cycle
+    -- without conceding meaningful evaluation.
+    if pos.ph <= 16 and pos.half >= 36 and math.abs(bestScore) < 120
+        and reached >= 3 and #rootMoves > 1 then
+        local pick, pickVal = chosen, bestScore
+        for i = 1, #rootMoves do
+            local m = rootMoves[i]
+            local sc = rootScores[m]
+            if type(sc) == "number" and sc >= bestScore - 20 then
+                local piece = pos.b[mFrom(m)]
+                local progressing = (piece and ptype(piece) == PAWN)
+                    or (pos.b[mTo(m)] ~= nil)
+                if progressing and sc + 14 > pickVal then
+                    pick, pickVal = m, sc + 14
+                end
+            end
+        end
+        if pick ~= chosen then
+            chosen = pick
+            bestScore = rootScores[pick] or bestScore
+        end
+    end
+
     -- Practical layer: among moves that score nearly the same, take the one
     -- that gives the opponent the most ways to go wrong. Weight and slack
     -- come from the opponent model, so this does nothing against an engine
@@ -2023,7 +2071,7 @@ function E.search(fen, opt)
         -- The main search usually ends by tripping the deadline, which leaves
         -- `stopped` latched. Give the practical layer its own short slice.
         stopped = false
-        deadline = os.clock() + math.max(0.06, math.min(0.45, thinkTime * 0.28))
+        deadline = math.min(os.clock() + math.max(0.06, math.min(0.45, thinkTime * 0.28)), hardDeadline)
         local slack = opt.slack or 40
         local candidates = {}
         local floorScore = bestScore - slack
@@ -2047,7 +2095,7 @@ function E.search(fen, opt)
             if m == bestMove then
                 verified[#verified + 1] = m
                 verifiedScore[m] = bestScore
-            elseif os.clock() <= deadline + thinkTime * 0.6 then
+            elseif os.clock() <= math.min(deadline + thinkTime * 0.6, hardDeadline) then
                 local undo = makeMove(pos, m)
                 local sc = -negamax(pos, verifyDepth, -INF, INF, 1, false)
                 unmakeMove(pos, m, undo)
@@ -2061,14 +2109,14 @@ function E.search(fen, opt)
 
         if #verified > 1 then
             stopped = false
-            deadline = os.clock() + math.max(0.06, math.min(0.35, thinkTime * 0.2))
+            deadline = math.min(os.clock() + math.max(0.06, math.min(0.35, thinkTime * 0.2)), hardDeadline)
             local model = opt.model or {}
             local evFor = {}
             for i = 1, #verified do
                 local m = verified[i]
                 -- the objective move gets its EV measured too, otherwise a
                 -- trap can win by default when the clock runs out mid-layer
-                if os.clock() <= deadline + thinkTime * 0.35 then
+                if os.clock() <= math.min(deadline + thinkTime * 0.35, hardDeadline) then
                     evFor[m] = E.fumble(pos, m, model)
                 else
                     evFor[m] = 0
@@ -2096,6 +2144,11 @@ function E.search(fen, opt)
                     local cap = hardSlack * 0.8
                     if bonus > cap then bonus = cap end
                     local total = sc + bonus
+                    -- Variety is a tie-break inside the verified window, not
+                    -- a licence to give away material.
+                    if variety > 0 then
+                        total = total + (E.decisionRand() * 2 - 1) * variety * 4
+                    end
                     if avoidTrades and pos.b[mTo(m)] and seeValue(pos, m) <= 0 then total = total - 24 end
                     if seekTrades and pos.b[mTo(m)] and seeValue(pos, m) >= 80 then total = total + 26 end
                     if total > bestVal then
@@ -2309,16 +2362,15 @@ function E.observe(beforeFen, afterFen, elapsed)
         local opp = pb.side
         local mine = 1 - opp
 
-        local cb = pieceCounts(pb, mine)
-        local ca = pieceCounts(pa, mine)
-
-        local materialLoss = 0
+        -- "captures" is how often the opponent took material from us; feeing
+        -- that into an aggression score inverts the model.
+        local co = pieceCounts(pb, opp)
+        local cn = pieceCounts(pa, opp)
         local captured = false
         for t = PAWN, QUEEN do
-            local lost = cb[t] - ca[t]
-            if lost > 0 then
-                materialLoss = materialLoss + lost * VAL[t]
+            if (co[t] or 0) - (cn[t] or 0) > 0 then
                 captured = true
+                break
             end
         end
 
@@ -2350,8 +2402,10 @@ function E.observe(beforeFen, afterFen, elapsed)
             end
         end
 
-        local evalBefore = evaluate(pb)      -- opponent's perspective
-        local evalAfter = -evaluate(pa)      -- also opponent's perspective
+        -- Strip the +10 side-to-move tempo term from both sides; otherwise
+        -- every observed "blunder" is inflated by 20cp.
+        local evalBefore = evaluate(pb) - 10
+        local evalAfter = -evaluate(pa) + 10
         local loss = evalBefore - evalAfter
         if loss < 0 then loss = 0 end
 
@@ -2364,7 +2418,7 @@ function E.observe(beforeFen, afterFen, elapsed)
         local okQ, qside = pcall(quiesce, pa, -INF, INF, 1)
         stopped, deadline = savedStopped, savedDeadline
         if okQ and type(qside) == "number" then
-            local qloss = evalBefore + qside   -- qside is ours; flip for theirs
+            local qloss = evalBefore + qside - 10
             if qloss > loss then
                 if qloss - loss >= 90 then OM.tacticalBlunders = OM.tacticalBlunders + 1 end
                 loss = qloss
@@ -2406,7 +2460,7 @@ function E.profile()
     -- Rating is the prior. A rating peer is not a coin flip: treating a 2300
     -- as a serial blunderer was the single biggest source of thrown-away Elo.
     if OM.rating > 0 then
-        local myRating = 2327
+        local myRating = tonumber(E.myRating) or 2327
         local gap = math.max(-700, math.min(900, myRating - OM.rating))
         local weak = math.max(0, gap)
         local err = math.clamp(0.06 + (weak / 700) ^ 2 * 0.5, 0.05, 0.6)
@@ -2469,12 +2523,10 @@ function E.profile()
         p.temperature = math.min(p.temperature or 36, 30)
         p.avoidTrades = false
     else
-        -- Scouting evidence can justify a little more practical play against
-        -- a genuinely lapse-prone opponent, never against a rating peer.
+        -- Scouting is informational only. Historical static-eval "blunders"
+        -- are too noisy to turn a rating peer into a trap target.
         local sd = E.scoutData
-        if type(sd) == "table" and sd.status == "done" and sd.moves
-            and sd.moves > 0 and sd.blunders and sd.blunders >= 3 then
-            p.weight = math.min(0.8, p.weight + 0.2)
+        if type(sd) == "table" and sd.status == "done" then
             p.scoutBlunders = sd.blunders
             p.scoutOpening = sd.opening
         end
@@ -2630,6 +2682,28 @@ end
 
 -- Static exchange value of a move: catches a move that simply gives away a
 -- piece to an immediate recapture.
+-- Returns the opponent's promotion reply if our move lets them queen safely
+-- on the very next ply. A shallow search can miss a pawn one square from
+-- promoting; this check cannot.
+function E.promotionReply(fen, uci)
+    local ok, pos = pcall(parseFen, fen)
+    if not ok or not pos then return false end
+    local m = E.findUci(pos, uci)
+    if not m then return false end
+    local undo = makeMove(pos, m)
+    local replies = genLegal(pos)
+    local found = false
+    for i = 1, #replies do
+        local r = replies[i]
+        if mPromo(r) == QUEEN and seeValue(pos, r) >= 200 then
+            found = E.describe(r)
+            break
+        end
+    end
+    unmakeMove(pos, m, undo)
+    return found
+end
+
 function E.moveSee(fen, uci)
     local ok, pos = pcall(parseFen, fen)
     if not ok or not pos then return nil end
@@ -2721,20 +2795,26 @@ local state = {
     oppText = "-",
     thinkText = "-",
     log = {},
+    history = {},
     enabled = true,
     human = true,
     autoNext = true,
     depthCap = 64,
+    deepUntimed = true,
     thinkMode = "rand",
-    thinkMin = 2.0,
-    thinkMax = 6.3,
-    thinkTime = 1.3,
+    thinkMin = 1.0,
+    thinkMax = 9.0,
+    thinkTime = 4.5,
     mimicEnabled = true,
-    mimicSpread = 3.0,
+    mimicSpread = 2.5,
     impatient = true,
-    humanMax = 0.54,
+    humanMax = 0.65,
     minMoveTime = 0.15,
-    variety = 1.0,
+    variety = 0.6,
+    botFixed = false,
+    botFixedTime = 6.0,
+    puzzleMin = 0.3,
+    puzzleMax = 1.2,
     exploit = true,
     autoAdjust = true,
     engineApi = true,
@@ -2743,6 +2823,9 @@ local state = {
     apiCache = {},
     apiCpCache = {},
     apiPvCache = {},
+    apiMissUntil = {},
+    apiDisabledUntil = 0,
+    apiSlowUntil = 0,
     scoutCache = {},
     scout = { status = "none" },
     apiFails = 0,
@@ -2782,10 +2865,12 @@ local state = {
     fallbackSettings = { BotId = "ForkKnox", ColorChoice = "White", TimeControlId = "Blitz3_2" },
 
     -- v4: auto grind, window behaviour, free navigation
-    strictTimers = true,
+    -- off: mimic, auto-adjust, impatience and flag-hunt stay live. The panel
+    -- holds the strict range for every move only when this is on.
+    strictTimers = false,
     flagHunt = true,
     flagHuntCfg = {
-        oppMax = 1.6, margin = 2.2, ourMax = 8.0,
+        oppMax = 1.6, margin = 2.2, ourMax = 4.0,
         gap = 0.9, floor = 0.5, minCp = 260, maxCrit = 0.55,
     },
     grindEnabled = false,
@@ -2804,6 +2889,7 @@ local state = {
         ChessInventory = true, ChessLeaderboard = true, ChessProfile = true,
         ChessShop = true, ChessEvent = true, ChessDailyRewards = true,
         ChessPlayers = true, ChessLessons = true, ChessAnalysis = true,
+        ChessTournament = true,
     },
     navTarget = nil,
     editorSection = nil,
@@ -2827,7 +2913,7 @@ local PERSIST_KEYS = {
     "enabled", "autoNext", "depthCap", "thinkMode", "thinkMin", "thinkMax",
     "thinkTime", "mimicEnabled", "mimicSpread", "impatient", "human",
     "humanMax", "minMoveTime", "variety", "exploit", "autoAdjust", "engineApi",
-    "confident", "flagHunt",
+    "confident", "flagHunt", "deepUntimed", "botFixed", "botFixedTime", "puzzleMin", "puzzleMax",
     "strictTimers", "grindEnabled", "grindMethod", "grindTarget", "grindMultiCount",
     "forgetLastMode",
     "draggable", "noDim", "closeOnOutside",
@@ -2844,7 +2930,8 @@ local LIMITS = {
     depthCap = { 12, 64 }, thinkMin = { 0.3, 8 }, thinkMax = { 0.3, 12 },
     thinkTime = { 0.3, 12 }, mimicSpread = { 0, 10 },
     humanMax = { 0, 1.5 }, minMoveTime = { 0.05, 1.5 }, variety = { 0, 2 },
-    grindMultiCount = { 2, 11 },
+    grindMultiCount = { 2, 11 }, botFixedTime = { 0.2, 12 },
+    puzzleMin = { 0.05, 8 }, puzzleMax = { 0.05, 12 },
 }
 local function sanitizeSettings()
     for k, lim in pairs(LIMITS) do
@@ -2858,8 +2945,11 @@ local function sanitizeSettings()
     if state.thinkMin > state.thinkMax then
         state.thinkMin, state.thinkMax = state.thinkMax, state.thinkMin
     end
+    if state.puzzleMin > state.puzzleMax then
+        state.puzzleMin, state.puzzleMax = state.puzzleMax, state.puzzleMin
+    end
     for _, k in ipairs({ "enabled", "autoNext", "mimicEnabled", "impatient", "human",
-        "exploit", "autoAdjust", "engineApi", "confident", "flagHunt", "strictTimers", "grindEnabled", "forgetLastMode", "draggable", "noDim",
+        "exploit", "autoAdjust", "engineApi", "confident", "flagHunt", "deepUntimed", "botFixed", "strictTimers", "grindEnabled", "forgetLastMode", "draggable", "noDim",
         "closeOnOutside", "navEnabled", "navPuzzleWithGame" }) do
         if type(state[k]) ~= "boolean" then state[k] = DEFAULT_SETTINGS[k] end
     end
@@ -2951,12 +3041,13 @@ do
         for _, k in ipairs({ "wins", "losses", "draws", "aborts" }) do
             if type(d[k]) == "number" then state[k] = math.floor(d[k]) end
         end
+        if type(d.history) == "table" then state.history = d.history end
         return true
     end
     state.saveRecord = function()
         if not haveFileApi() then return false end
         local d = { wins = state.wins, losses = state.losses, draws = state.draws,
-            aborts = state.aborts }
+            aborts = state.aborts, history = state.history }
         local encoded
         if not pcall(function() encoded = game:GetService("HttpService"):JSONEncode(d) end) then return false end
         return pcall(writefile, RECORD_FILE, encoded)
@@ -3392,13 +3483,68 @@ local function uciToGame(uci)
     return from, to, promo
 end
 
+-- Attached to state: the main chunk sits at Luau's 200-local ceiling.
+state.UCI_ALIAS = { e1h1 = "e1g1", e1a1 = "e1c1", e8h8 = "e8g8", e8a8 = "e8c8" }
+state.canonUci = function(s)
+    if type(s) ~= "string" then return nil end
+    s = s:lower()
+    return state.UCI_ALIAS[s] or s
+end
+state.uciInList = function(uci, list)
+    local c = state.canonUci(uci)
+    if not c or type(list) ~= "table" then return false end
+    for i = 1, #list do
+        if state.canonUci(list[i]) == c then return true end
+    end
+    return false
+end
+
+-- Break a repetition cycle at the root: prefer the next-best move that does
+-- not lead to a position already present in the real game history.
+state.breakRepeat = function(fen, res, hist)
+    if type(hist) ~= "table" or type(res) ~= "table"
+        or type(res.scores) ~= "table" or type(res.legal) ~= "table" then return nil end
+    local seen = {}
+    for i = 1, #hist do seen[hist[i]] = (seen[hist[i]] or 0) + 1 end
+    local best = res.move
+    local bestScore = type(res.scores[best]) == "number" and res.scores[best]
+        or (tonumber(res.score) or 0)
+    local cands = {}
+    for i = 1, #res.legal do
+        local m = res.legal[i]
+        local sc = res.scores[m]
+        if type(sc) == "number" and sc >= bestScore - 50 then
+            local u = E.describe(m)
+            local nf = E.apply(fen, u)
+            if nf and not seen[E.hashFen(nf)] then
+                cands[#cands + 1] = { m = m, sc = sc }
+            end
+        end
+    end
+    if #cands == 0 then return nil end
+    table.sort(cands, function(a, b) return a.sc > b.sc end)
+    if cands[1].m == best then return nil end
+    return E.describe(cands[1].m)
+end
+
+
 local function submit(uci)
     local lg = state.lg
-    if not lg then return false end
-    local from, to, promo = uciToGame(uci)
+    if not lg or lg._pending ~= nil or lg._isSyncing then return false end
+    if type(lg._premoves) == "table" and #lg._premoves > 0 then return false end
+    if not matchActive() or not ourTurn() then return false end
+    -- Stockfish-online emits Chess960 castling (e1h1); the game uses e1g1.
+    -- Canonicalise here as well as at validation so nothing reaches the game
+    -- in a spelling its legal-move generator does not recognise.
+    local want = state.canonUci(uci)
+    if not want then return false end
+    local from, to, promo = uciToGame(want)
     if not from or not to then return false end
     local ok = pcall(function() lg:_onBoardMove(from, to, promo) end)
-    return ok
+    if not ok then return false end
+    local pending = lg._pending
+    if type(pending) ~= "table" or pending.Uci ~= want then return false end
+    return true
 end
 
 -- ------------------------------------------------------------------
@@ -3502,6 +3648,18 @@ local function noteMatch()
         state.clockInitial = nil
         state.lastSubmitPly = -1
         state.moves = 0
+        -- A transient HTTP failure must not hand the rest of the session to
+        -- the shallow local search, and a new opponent needs a clean model.
+        state.apiFails = 0
+        state.apiDisabledUntil = 0
+        state.apiCache = {}
+        state.apiCpCache = {}
+        state.apiPvCache = {}
+        state.apiMissUntil = {}
+        local ownSide = (state.replica and state.replica.PlayerColor == 1) and "Black" or "White"
+        local own = state.replica and state.replica[ownSide]
+        local rr = own and tonumber(own.Rating) or 0
+        E.myRating = (rr and rr > 0) and rr or 2327
         state.log = {}
         state.lastOurFen = nil
         state.oppThinkAt = nil
@@ -3582,7 +3740,9 @@ end
 local function opponentIsStrong()
     -- The real Elo cliff in the match data is 2200, not 2300. Treat anyone
     -- rated 2100+ as a strength opponent: no traps, no variety, no book.
-    return (tonumber(state.oppRating) or 0) >= 2100
+    -- Same threshold as the profile's rated-peer floor. Above it the search
+    -- is pure strength: no book, no variety, no practical layer.
+    return (tonumber(state.oppRating) or 0) >= 2000
 end
 
 local function matchIsUntimed()
@@ -3612,6 +3772,17 @@ local function computeThinkTime()
     local orem = oppRemaining()
     local bullet = E.bulletNow()
 
+    if state.botFixed and isBotMatch() then
+        local v = math.clamp(tonumber(state.botFixedTime) or 6, 0.2, 12)
+        if bullet and rem then
+            local est = math.max(8, 40 - plyNow())
+            v = math.min(v, math.max(0.05, rem / est * 0.9))
+        end
+        if rem then v = math.min(v, math.max(0.05, rem * 0.2)) end
+        state.effortText = string.format("bot %.1fs", v)
+        return v
+    end
+
     -- Strict timers: the sliders are the whole answer. Mimic, auto-adjust and
     -- clock impatience are all off here; only a bullet-clock safety cap can
     -- shorten a move so a saved slider can never force a flag.
@@ -3622,7 +3793,7 @@ local function computeThinkTime()
         else
             local lo, hi = state.thinkMin, state.thinkMax
             if hi < lo then lo, hi = hi, lo end
-            v = lo + math.random() * (hi - lo)
+            v = lo + E.decisionRand() * (hi - lo)
         end
         v = math.max(math.max(0.05, state.minMoveTime or 0.15), v)
         if bullet and rem then
@@ -3657,14 +3828,14 @@ local function computeThinkTime()
         if state.thinkMode == "rand" then
             local lo, hi = state.thinkMin, state.thinkMax
             if hi < lo then lo, hi = hi, lo end
-            base = lo + math.random() * (hi - lo)
+            base = lo + E.decisionRand() * (hi - lo)
         else
             base = state.thinkTime
         end
     end
 
     if state.mimicEnabled and base then
-        base = base + (math.random() * 2 - 1) * state.mimicSpread
+        base = base + (E.decisionRand() * 2 - 1) * state.mimicSpread
     end
 
     if state.autoAdjust then
@@ -3678,6 +3849,18 @@ local function computeThinkTime()
         end
         base = (base and (base * 0.35 + target * 0.65)) or target
         base = math.clamp(base, lo, hi)
+    end
+
+    -- Human pacing: most moves sit near the opponent's tempo, but a few are
+    -- visibly longer and a few are quick. Applied before impatience and the
+    -- hard clock cap, so a "deep think" can never spend time the clock lacks.
+    if state.thinkMode == "rand" and not state.strictTimers and base then
+        local mood = E.decisionRand()
+        if mood < 0.10 then
+            base = base * (2.0 + E.decisionRand() * 1.0)
+        elseif mood > 0.88 then
+            base = base * (0.5 + E.decisionRand() * 0.25)
+        end
     end
 
     local sharpFen = readFen()
@@ -3760,6 +3943,11 @@ local function computeThinkTime()
             result = math.clamp(result, lo, hi)
         end
     end
+    -- Untimed practice games have no clock to protect: search substantially
+    -- deeper there. Human blitz keeps the saved human pacing and all caps.
+    if state.deepUntimed and matchIsUntimed() then
+        result = math.min(result * 2.5, 12)
+    end
     state.effortText = string.format("saved %.1fs", result)
     return result
 end
@@ -3797,12 +3985,24 @@ end
 state.getEngineMove = function(fen)
     if not state.engineApi or type(fen) ~= "string" then return nil end
     local cached = state.apiCache[fen]
-    if cached ~= nil then
-        state.apiText = cached == false and "api/cache:miss" or "api/cache:hit"
-        return cached or nil
+    if type(cached) == "string" then
+        state.apiText = "api/cache:hit"
+        return cached
+    end
+    local missUntil = state.apiMissUntil[fen]
+    if missUntil and os.clock() < missUntil then
+        state.apiText = "api/cache:miss"
+        return nil
     end
     if state.apiFails >= 4 then
-        state.apiText = "api:off"
+        if os.clock() < (state.apiDisabledUntil or 0) then
+            state.apiText = "api:cooldown"
+            return nil
+        end
+        state.apiFails = 0
+    end
+    if state.apiSlowUntil and os.clock() < state.apiSlowUntil then
+        state.apiText = "api:slow"
         return nil
     end
     local HS = game:GetService("HttpService")
@@ -3814,13 +4014,13 @@ state.getEngineMove = function(fen)
     -- depth-14 query, so try it first.
     local okC, bodyC = pcall(function()
         return game:HttpGet("https://lichess.org/api/cloud-eval?fen=" .. urlFen(fen)
-            .. "&multiPv=3")
+            .. "&multiPv=5")
     end)
     if okC and type(bodyC) == "string" and #bodyC > 4 then
         local okD, data = pcall(function() return HS:JSONDecode(bodyC) end)
         if okD and type(data) == "table" and type(data.pvs) == "table"
             and type(data.pvs[1]) == "table" and type(data.pvs[1].moves) == "string"
-            and (tonumber(data.depth) or 0) >= 18 then
+            and (tonumber(data.depth) or 0) >= 12 then
             local side = tostring(fen:match(" (%a) ") or "w")
             local sign = (side == "w") and 1 or -1
             local pvs = {}
@@ -3845,13 +4045,14 @@ state.getEngineMove = function(fen)
                 state.apiFails = 0
                 state.apiText = string.format("cloud d%d mp%d %.1fs %s",
                     math.floor(tonumber(data.depth) or 0), #pvs, os.clock() - t0, uci)
+                if os.clock() - t0 > 1.8 then state.apiSlowUntil = os.clock() + 20 end
                 return uci
             end
         end
     end
 
     local ok, body = pcall(function()
-        return game:HttpGet("https://stockfish.online/api/s/v2.php?fen=" .. urlFen(fen) .. "&depth=14")
+        return game:HttpGet("https://stockfish.online/api/s/v2.php?fen=" .. urlFen(fen) .. "&depth=15")
     end)
     local sfData
     if ok and type(body) == "string" and #body > 4 then
@@ -3868,11 +4069,17 @@ state.getEngineMove = function(fen)
         state.apiCpCache[fen] = tonumber(sfData and sfData.evaluation)
         state.apiFails = 0
         state.apiText = string.format("SF14 %.1fs %s", os.clock() - t0, uci)
+        if os.clock() - t0 > 1.8 then state.apiSlowUntil = os.clock() + 20 end
         return uci
     end
-    state.apiCache[fen] = false
     state.apiCpCache[fen] = nil
+    state.apiMissUntil[fen] = os.clock() + 20
     state.apiFails = state.apiFails + 1
+    if state.apiFails >= 4 then
+        state.apiDisabledUntil = os.clock() + 30
+        state.apiFails = 0
+    end
+    if os.clock() - t0 > 1.8 then state.apiSlowUntil = os.clock() + 20 end
     state.apiText = "api:fallback"
     return nil
 end
@@ -3954,8 +4161,10 @@ local function thinkAndMove()
     if state.busy then return end
     state.busy = true
     local thinkStarted = os.clock()
+    local safeFen
     local ok, err = pcall(function()
         local fen = readFen()
+        safeFen = fen
         if not fen then
             state.status = "board not readable"
             return
@@ -4018,7 +4227,7 @@ local function thinkAndMove()
         local vsStrong = opponentIsStrong()
         local extraWait = 0
         if state.human then
-            extraWait = math.random() * math.max(0, state.humanMax)
+            extraWait = E.decisionRand() * math.max(0, state.humanMax)
             if extraWait > budget * 0.4 then extraWait = budget * 0.4 end
             if E.bulletNow() and extraWait > 0.12 then extraWait = 0.12 end
         end
@@ -4041,7 +4250,7 @@ local function thinkAndMove()
         -- second than an endpoint already returning api:fallback.
         local remForApi = myRemaining()
         local apiBudgetOk = (not remForApi)
-            or (remForApi > math.max(25, budget * 4 + 2))
+            or (remForApi > math.max(40, budget * 4 + 2))
         local apiUci = (state.engineApi and not E.bulletNow() and apiBudgetOk)
             and state.getEngineMove(fen) or nil
         if apiUci and (os.clock() - thinkStarted) > math.max(budget * 1.5, 1.2) then
@@ -4054,23 +4263,72 @@ local function thinkAndMove()
                     if legal[i] == apiUci then okApi = true; break end
                 end
                 if not okApi then
-                    -- Cloud multipv gives alternates; try them before dropping
-                    -- to a much shallower local search.
+                    -- Pick the best legal multipv line, not the first one
+                    -- in wire order; reject a large drop from the top PV.
+                    local pvs = state.apiPvCache[fen]
+                    apiUci = nil
+                    local topCp = pvs and pvs[1] and tonumber(pvs[1].cp)
+                    local bestCp = -INF
+                    if type(pvs) == "table" then
+                        for j = 1, #pvs do
+                            local pv = pvs[j]
+                            if pv and state.uciInList(pv.uci, legal) then
+                                local cp = tonumber(pv.cp) or -INF
+                                if cp > bestCp then
+                                    bestCp, apiUci = cp, pv.uci
+                                end
+                            end
+                        end
+                    end
+                    if apiUci and type(topCp) == "number"
+                        and bestCp < topCp - 120 then
+                        apiUci = nil
+                        state.apiText = "api:pv-drop"
+                    end
+                    if apiUci then
+                        state.apiCpCache[fen] = bestCp
+                    else
+                        state.apiText = state.apiText == "api:pv-drop"
+                            and state.apiText or "api:illegal"
+                    end
+                end
+            end
+            if apiUci and type(state.gameHist) == "table" then
+                local nf = E.apply(fen, apiUci)
+                local repeated = false
+                if nf then
+                    local h = E.hashFen(nf)
+                    for i = 1, #state.gameHist do
+                        if state.gameHist[i] == h then repeated = true; break end
+                    end
+                end
+                if repeated then
+                    -- A cached cloud move that walks back into a position we
+                    -- already played is what produces threefold draws. Take a
+                    -- multipv alternate that leads somewhere new, or search.
                     local pvs = state.apiPvCache[fen]
                     apiUci = nil
                     if type(pvs) == "table" then
                         for j = 1, #pvs do
-                            for i = 1, #legal do
-                                if legal[i] == pvs[j].uci then
-                                    apiUci = pvs[j].uci
+                            local u = pvs[j] and pvs[j].uci
+                            if u and state.uciInList(u, legal) then
+                                local altFen = E.apply(fen, u)
+                                local ah = altFen and E.hashFen(altFen)
+                                local used = false
+                                if ah then
+                                    for i = 1, #state.gameHist do
+                                        if state.gameHist[i] == ah then used = true; break end
+                                    end
+                                end
+                                if not used then
+                                    apiUci = u
                                     state.apiCpCache[fen] = pvs[j].cp
                                     break
                                 end
                             end
-                            if apiUci then break end
                         end
                     end
-                    if not apiUci then state.apiText = "api:illegal" end
+                    if not apiUci then state.apiText = "api:repeat" end
                 end
             end
             if apiUci then state.bookText = "api" end
@@ -4115,6 +4373,27 @@ local function thinkAndMove()
             if bookUci then
                 local see = E.moveSee(fen, bookUci)
                 if type(see) == "number" and see < -80 then bookUci = nil end
+            end
+        end
+
+        -- Build the real-game history before any API or book shortcut. The
+        -- repetition guard must compare against this turn, not against a
+        -- stale table left by an earlier local search.
+        state.gameHist = {}
+        E.gameHist = state.gameHist
+        local hf0 = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+        local h00 = E.hashFen(hf0)
+        if h00 then state.gameHist[1] = h00 end
+        local repH = state.replica
+        if repH and type(repH.Moves) == "table" then
+            for i = 1, #repH.Moves do
+                local u = repH.Moves[i] and repH.Moves[i].Uci
+                if type(u) ~= "string" then break end
+                local nf = E.apply(hf0, u)
+                if not nf then break end
+                hf0 = nf
+                local hh = E.hashFen(nf)
+                if hh then state.gameHist[#state.gameHist + 1] = hh end
             end
         end
 
@@ -4232,6 +4511,21 @@ local function thinkAndMove()
                 end
             end
         end
+        -- Re-read the board after the API call and the search. Validating a
+        -- move against a stale position is how a random move gets submitted.
+        local fenNow = readFen()
+        if not fenNow or fenNow ~= fen then
+            state.status = "position changed, abort"
+            state.lastError = "fen changed during think"
+            return
+        end
+        local legalNow = gameLegalList()
+        if legalNow and #legalNow > 0 then legal = legalNow end
+        if not legal then
+            state.status = "no legal list"
+            return
+        end
+
         local cp = tonumber(res.score) or 0
         state.prevScore = cp
         if cp > 260 then
@@ -4260,16 +4554,16 @@ local function thinkAndMove()
         end
 
         local uci = (type(res.move) == "string") and res.move or E.describe(res.move)
-        if legal then
-            local okMove = false
-            for i = 1, #legal do
-                if legal[i] == uci then okMove = true; break end
-            end
-            if not okMove then
-                local fallback = legal[math.random(1, #legal)]
-                state.lastError = "engine move " .. uci .. " illegal, played " .. fallback
-                uci = fallback
-            end
+        uci = state.canonUci(uci) or uci
+        if not state.uciInList(uci, legal) then
+            state.status = "engine move illegal"
+            state.lastError = "engine move " .. tostring(uci) .. " not in legal list"
+            log(state.lastError)
+            return
+        end
+        local alt = state.breakRepeat(fen, res, state.gameHist)
+        if alt and state.uciInList(alt, legal) then
+            uci = alt
         end
 
         local scoreTxt
@@ -4304,8 +4598,10 @@ local function thinkAndMove()
         end
         local okMate, mateReply = pcall(E.mateReplyAfter, fen, uci)
         local okSee, see = pcall(E.moveSee, fen, uci)
+        local okProm, promReply = pcall(E.promotionReply, fen, uci)
         local unsafe = (okMate and mateReply ~= nil)
             or (okSee and type(see) == "number" and see < -120)
+            or (okProm and promReply ~= false)
         if unsafe then
             local altRes = E.search(fen, {
                 depth = math.max(8, state.depthCap),
@@ -4319,33 +4615,37 @@ local function thinkAndMove()
                 for i = 1, #altRes.legal do alts[#alts + 1] = altRes.legal[i] end
             end
             if altRes and altRes.move then table.insert(alts, 1, altRes.move) end
-            local replacement, replacementSee = nil, (type(see) == "number" and see or -INF)
+            -- Rank by the search's own root score. SEE of the rejected move
+            -- must never gate the replacement: a high-SEE capture can still
+            -- allow mate, and a quiet move with SEE 0 is usually the defence.
+            local replacement, replacementScore = nil, -INF
             for i = 1, #alts do
                 local a = alts[i]
                 if a and a ~= 0 then
                     local au = E.describe(a)
-                    local inGame = false
-                    if legal then
-                        for j = 1, #legal do
-                            if legal[j] == au then inGame = true; break end
+                    if au ~= uci and state.uciInList(au, legal) then
+                        local amOk, am = pcall(E.mateReplyAfter, fen, au)
+                        local asOk, as = pcall(E.moveSee, fen, au)
+                        local apOk, ap = pcall(E.promotionReply, fen, au)
+                        if (not amOk or not am) and asOk
+                            and type(as) == "number" and as >= -120
+                            and (not apOk or ap == false) then
+                            local sr = altRes and altRes.scores and altRes.scores[a]
+                            if type(sr) ~= "number" then sr = -i end
+                            if sr > replacementScore then
+                                replacement, replacementScore = au, sr
+                            end
                         end
-                    else
-                        inGame = true
-                    end
-                    local amOk, am = pcall(E.mateReplyAfter, fen, au)
-                    local asOk, as = pcall(E.moveSee, fen, au)
-                    if inGame and (not amOk or not am) and asOk
-                        and type(as) == "number" and as >= -120 and as > replacementSee then
-                        replacement, replacementSee = au, as
                     end
                 end
             end
             if replacement then
                 uci = replacement
-                state.apiText = mateReply and "defense:mate" or "defense:see"
+                state.apiText = mateReply and "defense:mate"
+                    or (promReply and "defense:promotion" or "defense:see")
                 state.bestText = uci:sub(1, 2) .. "-" .. uci:sub(3, 4)
                     .. (#uci > 4 and ("=" .. uci:sub(5):upper()) or "")
-                log("defense rejected " .. tostring(mateReply or see))
+                log("defense rejected " .. tostring(mateReply or promReply or see))
             end
         end
 
@@ -4371,6 +4671,9 @@ local function thinkAndMove()
                 local target = math.max(cfg.floor, horem + cfg.gap)
                 huntHold = hrem - target
                 if huntHold < 0 then huntHold = 0 end
+                -- Never spend more than a small slice of a live clock on a
+                -- gamble that the opponent actually flags.
+                huntHold = math.min(huntHold, math.max(0.15, hrem * 0.12), 0.8)
                 if huntHold > 0 then state.status = "flag hunt" end
             end
         end
@@ -4382,10 +4685,37 @@ local function thinkAndMove()
                 hold = math.min(hold, 0.3)
             end
         end
+        -- Higher confidence sends sooner. The jitter keeps the visible move
+        -- times human-shaped instead of tracking the win probability exactly.
+        if not state.strictTimers then
+            local conf = 0.5
+            if apiUci then
+                local cp = tonumber(state.apiCpCache[fen])
+                if cp then conf = E.moveConfidence(cp) end
+            elseif bookUci then
+                conf = 0.8
+            elseif type(res.score) == "number" then
+                conf = E.moveConfidence(res.score)
+            end
+            if res.mate then conf = 1 end
+            local scale = math.max(0.12, 1.15 - conf * 0.9)
+                * (0.85 + E.decisionRand() * 0.3)
+            local cap = math.max(0.12, budget * scale)
+            if hold > cap then hold = cap end
+        end
+
         if huntHold > 0 then hold = math.max(hold, huntHold) end
         if hold > 0 then
-            local guard = myRemaining()
-            if type(guard) ~= "number" or guard > 0.35 then task.wait(hold) end
+            local left = hold
+            while left > 0.02 do
+                if state.destroyed then return end
+                local guard = myRemaining()
+                if type(guard) == "number" and guard <= 0.5 then break end
+                if not matchActive() or not ourTurn() or not readyToMove() then break end
+                local slice = math.min(left, 0.25)
+                task.wait(slice)
+                left = left - slice
+            end
         end
         if state.destroyed then return end
         if not matchActive() or not ourTurn() then
@@ -4393,7 +4723,6 @@ local function thinkAndMove()
             return
         end
 
-        state.lastSubmitPly = beforePly
         state.lastSubmitAt = os.clock()
         local sent = submit(uci)
         if not sent then
@@ -4401,6 +4730,7 @@ local function thinkAndMove()
             log("submit failed " .. uci)
             return
         end
+        state.lastSubmitPly = beforePly
         state.oppStartAt = workspace:GetServerTimeNow()
         state.oppStartPly = beforePly
 
@@ -4411,7 +4741,8 @@ local function thinkAndMove()
                 advanced, plyAdvanced = true, true
                 break
             end
-            if state.lg and state.lg._pending then advanced = true; break end
+            if not matchActive() then break end
+            if state.lg and state.lg._pending == nil then break end
         end
 
         if advanced then
@@ -4420,7 +4751,10 @@ local function thinkAndMove()
             log("played " .. uci)
         else
             state.status = "move not registered"
-            log("retry " .. uci)
+            state.lastSubmitPly = -1
+            state.lastOurFen = nil
+            state.oppThinkAt = nil
+            log("move not registered " .. uci)
         end
 
         -- snapshot the position we handed them; the next time we get the
@@ -4440,6 +4774,25 @@ local function thinkAndMove()
     if not ok then
         state.lastError = tostring(err)
         state.status = "error"
+        -- A single exception must not cost a whole turn. Fall back to a
+        -- shallow, pure-strength search straight through the submit path.
+        local f = readFen() or safeFen
+        if f and matchActive() and ourTurn() and readyToMove() then
+            local fell = pcall(function()
+                local res = E.search(f, {
+                    depth = 12, time = 0.6, yield = false,
+                    freshTT = true, hist = state.gameHist,
+                })
+                if res and res.move then
+                    local u = E.describe(res.move)
+                    if state.uciInList(u, gameLegalList()) then
+                        state.lastSubmitAt = os.clock()
+                        if submit(u) then state.lastSubmitPly = plyNow() end
+                    end
+                end
+            end)
+            if not fell then state.lastError = "fallback failed: " .. tostring(state.lastError) end
+        end
     end
     state.busy = false
 end
@@ -4540,6 +4893,7 @@ do
         { id = "Rapid15_10",  label = "15+10 rapid" },
         { id = "Rapid30_0",   label = "30 min rapid" },
         { id = "Bots",        label = "Bots (ForkKnox)" },
+        { id = "Tournaments", label = "Tournaments" },
         { id = "Puzzles",     label = "Puzzles" },
     }
     state.GRIND_MODES = MODES
@@ -4651,6 +5005,26 @@ do
             end
         end
         return n
+    end
+
+    state.openTournamentPage = function()
+        local nav = pg:FindFirstChild("ChessGame")
+        nav = nav and nav:FindFirstChild("Nav")
+        local items = nav and nav:FindFirstChild("Items")
+        local btn = items and items:FindFirstChild("TournamentButton")
+        if btn and pressButton(btn) > 0 then return true end
+        local g = pg:FindFirstChild("ChessTournament")
+        if g then
+            g.Enabled = true
+            state.navTarget = g.Name
+            local play = g:FindFirstChild("Main")
+            play = play and play:FindFirstChild("Body")
+            play = play and play:FindFirstChild("Summary")
+            play = play and play:FindFirstChild("PlayButton")
+            if play then pressButton(play) end
+            return true
+        end
+        return false
     end
 
     state.openPuzzlePage = function()
@@ -4786,6 +5160,12 @@ local function tryAutoNext()
     if gm == "Puzzles" and matchActive() and not state.navPuzzleWithGame then
         -- Never open puzzles over a live match.
         gm = nil
+    end
+    if gm == "Tournaments" then
+        state.lastGrindMode = "Tournaments"
+        pcall(state.openTournamentPage)
+        log("auto grind: tournaments")
+        return
     end
     if gm == "Puzzles" then
         state.lastGrindMode = "Puzzles"
@@ -5096,6 +5476,11 @@ function PUZZLE.think(pgui)
         return
     end
     if fen == state.puzzleFen and os.clock() - state.puzzleAt < 1.2 then return end
+    local guardWait = 0
+    while bv._isSubmittingMove and guardWait < 12 do
+        task.wait(0.1)
+        guardWait = guardWait + 1
+    end
     if bv._isSubmittingMove then return end
     local ctrl = bv._controller
     if not ctrl or type(ctrl.OnMove) ~= "function" then state.status = "no puzzle controller"; return end
@@ -5103,13 +5488,15 @@ function PUZZLE.think(pgui)
     state.status = "thinking"
     local t0 = os.clock()
     local uci = state.getEngineMove(fen)
+    uci = uci and state.canonUci(uci) or nil
     local elapsed = os.clock() - t0
     if not uci then
         local res = E.search(fen, {
             depth = state.depthCap,
-            -- Puzzles are forced tactical positions. Cap the budget so a slow
-            -- think-time setting cannot hold the queue between solves.
-            time = math.min(computeThinkTime(), 2.2),
+            -- Puzzles are forced tactical positions. The timer tab controls
+            -- this window so a solved puzzle is answered promptly.
+            time = math.min(state.puzzleMin, state.puzzleMax)
+                + E.decisionRand() * math.abs(state.puzzleMax - state.puzzleMin),
             yield = true,
             trapWeight = 0,
             slack = 0,
@@ -5129,7 +5516,14 @@ function PUZZLE.think(pgui)
     state.puzzleFen = fen
     state.puzzleAt = os.clock()
     state.bestText = uci:sub(1, 2) .. "-" .. uci:sub(3, 4) .. (#uci > 4 and ("=" .. uci:sub(5):upper()) or "")
+    local beforeFen = bv:GetShownFen()
     local ok, sent = pcall(function() return ctrl.OnMove(from, to, promo) end)
+    if ok and sent ~= false then
+        task.wait(0.15)
+        if bv:GetShownFen() == beforeFen then
+            pcall(function() return ctrl.OnMove(from, to, promo) end)
+        end
+    end
     if not ok or sent == false then
         -- A cloud move that the puzzle controller refuses: use local search.
         local res = E.search(fen, { depth = state.depthCap, time = 1.0, yield = true })
@@ -5151,32 +5545,46 @@ do
 state.trackResult = function()
     local key = state.matchKey
     if not key or state.resultMatch == key then return end
+    -- The replica result is authoritative. Reading the result popup's title
+    -- misclassified threefold draws as wins and stale titles as new results.
+    local rep = state.replica
+    local res = rep and rep.Result
+    local winner = res and res.Winner
+    local reason = tostring(res and res.Reason or "")
+    local ourColor = (rep and rep.PlayerColor == 1) and "Black" or "White"
     local ok, text = pcall(function()
         local g = game:GetService("Players").LocalPlayer.PlayerGui:FindFirstChild("ChessResult")
         local t = g and g:FindFirstChild("TitleLabel", true)
         return t and tostring(t.Text) or ""
     end)
-    if not ok or type(text) ~= "string" or #text == 0 then return end
+    local low = (ok and type(text) == "string") and text:lower() or ""
+    if not winner and #low == 0 then return end
     state.resultMatch = key
-    local low = text:lower()
-    -- The bot tab says "You defeated Kempelen Prime", which contains the
-    -- word "defeat"; check the winning form before the losing form.
-    if low:find("you defeated") or low:find("you won") or low:find("victory") then
-        state.wins = state.wins + 1
-        state.lastResult = "win"
-    elseif low:find("draw") or low:find("stalemate") then
+    if winner then
+        if winner == ourColor then
+            state.wins = state.wins + 1
+            state.lastResult = "win"
+        else
+            state.losses = state.losses + 1
+            state.lastResult = "loss"
+        end
+    elseif reason:find("Repetition") or reason:find("Stalemate")
+        or reason:find("Fifty") or reason:find("Insufficient")
+        or reason:find("Draw") or low:find("draw") then
         state.draws = state.draws + 1
         state.lastResult = "draw"
-    elseif low:find("you lost") or low:find("you lose")
-        or low:find("defeated by") or low:find("were defeated") then
-        state.losses = state.losses + 1
-        state.lastResult = "loss"
     elseif low:find("aborted") or low:find("abandoned") or low:find("no rating change") then
         state.aborts = state.aborts + 1
         state.lastResult = "aborted"
     else
-        return
+        state.draws = state.draws + 1
+        state.lastResult = "draw"
     end
+    state.history = type(state.history) == "table" and state.history or {}
+    table.insert(state.history, 1, string.format("%s|%s|%s|%d|%s|%s", key,
+        state.lastResult, tostring(reason), plyNow(), tostring(state.oppName),
+        os.date("%m-%d %H:%M")))
+    while #state.history > 40 do table.remove(state.history) end
     pcall(state.saveRecord)
     -- Loss, draw and abort all show a result layout the rematch path misses.
     -- Press its real buttons directly and take the auto-next cooldown so two
@@ -5924,6 +6332,24 @@ local function makeNativeUi()
         return tagRow(lbl)
     end
 
+    -- Non-collapsible sub-title inside an editor. It belongs to the section
+    -- that was active when it was created, so opening that editor shows it
+    -- together with the controls underneath it.
+    local function addSubTitle(text)
+        local lbl = Instance.new("TextLabel")
+        lbl.Name = "SubTitle_" .. text
+        lbl.Size = UDim2.new(1, 0, 0, 24)
+        lbl.BackgroundTransparency = 1
+        lbl.Font = Enum.Font.GothamBold
+        lbl.TextSize = 12
+        lbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.LayoutOrder = nextOrder()
+        lbl.Parent = body
+        lbl.Text = text
+        return tagRow(lbl)
+    end
+
     -- Native slider row: Label top-left, Value top-right, Track with a white
     -- knob and an amber fill underneath. Drag anywhere on the track.
     local function addSlider(text, min, max, step, get, set, fmt)
@@ -6018,7 +6444,8 @@ local function makeNativeUi()
     addBigAction("Window Editor", function() setEditor("WINDOW") end)
     addBigAction("Free Navigation Editor", function() setEditor("FREE NAVIGATION") end)
 
-    addSection("BOT CONTROL")
+    handles.titles = handles.titles or {}
+    handles.titles.bot = addSection("BOT CONTROL")
 
     addToggle("Auto play", function() return state.enabled end, function(v) state.enabled = v end)
     addToggle("Auto play again", function() return state.autoNext end, function(v) state.autoNext = v end)
@@ -6050,8 +6477,10 @@ local function makeNativeUi()
         log("defaults restored")
     end)
 
-    addSection("TIMING")
 
+    local timingTitle = addSection("TIMING")
+    handles.titles = handles.titles or {}
+    handles.titles.timing = timingTitle
     addToggle("Mimic opponent", function() return state.mimicEnabled end, function(v) state.mimicEnabled = v end)
     addSlider("Mimic range", 0, 10, 0.1,
         function() return state.mimicSpread end,
@@ -6089,6 +6518,28 @@ local function makeNativeUi()
         function() return state.thinkTime end,
         function(v) state.thinkTime = v end,
         function(v) return string.format("%.1fs", v) end)
+    addToggle("Fixed bot time", function() return state.botFixed end,
+        function(v) state.botFixed = v end)
+    addSlider("Bot time", 0.2, 12, 0.1,
+        function() return state.botFixedTime end,
+        function(v) state.botFixedTime = v end,
+        function(v) return string.format("%.1fs", v) end)
+    local botTimerInfo = addInfo(10, true)
+    botTimerInfo.Text = "Fixed bot time holds this exact budget against practice bots only. Human games keep the range, mimic, auto-adjust and impatience below."
+    addSlider("Puzzle min", 0.05, 4, 0.05,
+        function() return state.puzzleMin end,
+        function(v)
+            state.puzzleMin = v
+            if state.puzzleMax < v then state.puzzleMax = v end
+        end,
+        function(v) return string.format("%.2fs", v) end)
+    addSlider("Puzzle max", 0.05, 6, 0.05,
+        function() return state.puzzleMax end,
+        function(v)
+            state.puzzleMax = v
+            if state.puzzleMin > v then state.puzzleMin = v end
+        end,
+        function(v) return string.format("%.2fs", v) end)
 
     addSection("PLAY STYLE")
 
@@ -6102,6 +6553,8 @@ local function makeNativeUi()
         function(v) state.confident = v end)
     addToggle("Flag hunt (rare)", function() return state.flagHunt end,
         function(v) state.flagHunt = v end)
+    addToggle("Deep untimed", function() return state.deepUntimed end,
+        function(v) state.deepUntimed = v end)
     local confidentInfo = addInfo(10, true)
     confidentInfo.Text = "Confident: at 50% confidence or less the engine searches again inside the same think window and keeps the second move only if it is at least as confident."
     addSlider("Move variety", 0, 2, 0.1,
@@ -6146,14 +6599,18 @@ local function makeNativeUi()
 
     addSection("AUTO GRIND EDITOR")
     handles.hiddenMain["AUTO GRIND EDITOR"] = true
+    handles.titles = handles.titles or {}
+    handles.titles.target = addSubTitle("TARGET MODE")
     addCycle("Target mode", modeIds,
         function() return state.grindTarget end,
         function(v) state.grindTarget = v end,
         function(v) return state.grindLabel(v) end)
+    handles.titles.multi = addSubTitle("MULTI ROTATION")
     addCycle("Multi count", countValues,
         function() return state.grindMultiCount end,
         function(v) state.grindMultiCount = v end,
         function(v) return tostring(v) .. " modes" end)
+    handles.titles.pool = addSubTitle("MODE POOL")
     for i = 1, #state.GRIND_MODES do
         local id = state.GRIND_MODES[i].id
         local label = state.GRIND_MODES[i].label
@@ -6176,7 +6633,7 @@ local function makeNativeUi()
             end)
     end
 
-    addSection("WINDOW")
+    handles.titles.window = addSection("WINDOW")
     handles.hiddenMain["WINDOW"] = true
     addToggle("Draggable UI", function() return state.draggable end,
         function(v)
@@ -6193,6 +6650,7 @@ local function makeNativeUi()
 
     addSection("FREE NAVIGATION")
     handles.hiddenMain["FREE NAVIGATION"] = true
+    handles.titles.pages = addSubTitle("PAGES")
     addToggle("Free navigation", function() return state.navEnabled end,
         function(v) state.navEnabled = v end)
     addToggle("Puzzle + game at once", function() return state.navPuzzleWithGame end,
@@ -6208,6 +6666,7 @@ local function makeNativeUi()
     local pageNames = {
         "ChessInventory", "ChessLeaderboard", "ChessProfile", "ChessShop",
         "ChessEvent", "ChessDailyRewards", "ChessPlayers", "ChessLessons", "ChessAnalysis",
+        "ChessTournament",
     }
     for _, name in ipairs(pageNames) do
         addToggle("Page: " .. name:gsub("Chess", ""),
@@ -6236,6 +6695,43 @@ local function makeNativeUi()
     handles.clockLabel = clockLabel
     handles.styleLabel = styleLabel
     handles.logLabel = logLabel
+
+    -- Live section titles: each editor says what it is actually set to, not
+    -- a name the player already knows from the button they just pressed.
+    handles.syncs[#handles.syncs + 1] = function()
+        local t = handles.titles
+        if type(t) ~= "table" then return end
+        local m = state.grindMethod
+        if t.bot then
+            t.bot.Text = "BOT CONTROL  "
+                .. (state.enabled and "PLAY ON" or "PLAY OFF")
+                .. (state.autoNext and "  /  REQUEUE ON" or "")
+        end
+        if t.timing then
+            t.timing.Text = string.format("TIMING  %.1f - %.1fs", state.thinkMin, state.thinkMax)
+        end
+        if t.target then
+            t.target.Text = m == "target" and ("TARGET  " .. tostring(state.grindLabel(state.grindTarget)))
+                or m == "multi" and ("MULTI  " .. tostring(state.grindMultiCount) .. " MODES")
+                or m == "random" and "RANDOM ROTATION" or "ROTATION OFF"
+        end
+        if t.multi then
+            t.multi.Text = m == "multi" and "MULTI ROTATION" or "MULTI COUNT"
+        end
+        if t.pool then
+            local enabled = 0
+            for _, id in ipairs(state.grindPool) do if id then enabled = enabled + 1 end end
+            t.pool.Text = string.format("MODE POOL  %d SELECTED", enabled)
+        end
+        if t.window then
+            t.window.Text = "WINDOW  " .. (state.draggable and "DRAG ON" or "DRAG OFF")
+        end
+        if t.pages then
+            local enabled = 0
+            for _, v in pairs(state.navAllowed) do if v then enabled = enabled + 1 end end
+            t.pages.Text = string.format("PAGES  %d ALLOWED", enabled)
+        end
+    end
 
     -- Apply the main-view filter now so editor-only sections start hidden.
     setEditor(nil)
@@ -6557,6 +7053,7 @@ local function makeFallbackUi()
     syncs[#syncs + 1] = mkToggle("Human delays", function() return state.human end, function(v) state.human = v end)
     syncs[#syncs + 1] = mkToggle("Auto play again", function() return state.autoNext end, function(v) state.autoNext = v end)
     syncs[#syncs + 1] = mkToggle("Auto adjust", function() return state.autoAdjust end, function(v) state.autoAdjust = v end)
+    syncs[#syncs + 1] = mkToggle("Deep untimed", function() return state.deepUntimed end, function(v) state.deepUntimed = v end)
 
     -- Fallback panel is centred and stays there; dragging is opt-in only
     -- through the native panel's Draggable UI switch.
